@@ -1,6 +1,6 @@
 //! iroh transport to the phone: one bi-stream per request, lazily connected,
 //! connection reused and re-established once on failure. A phone that sleeps
-//! between requests is woken via its UnifiedPush endpoint before connecting.
+//! between requests is woken via its push endpoint before connecting.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -17,6 +17,8 @@ use crate::proto::{self, Request, Response};
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 /// How long a phone woken by a push gets to come up.
 const WAKE_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+/// The same if the user has to tap a notification first.
+const TAP_CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
 const WAKE_RETRY: Duration = Duration::from_secs(1);
 const PUSH_TIMEOUT: Duration = Duration::from_secs(10);
 /// Upper bound on one request round trip, including the user's fingerprint prompt.
@@ -62,7 +64,7 @@ impl Phone {
         *self.last_request.lock().expect("not poisoned") = Instant::now();
     }
 
-    /// Enables waking the phone via UnifiedPush and keeping its endpoint (and
+    /// Enables waking the phone via push and keeping its endpoint (and
     /// the config file) up to date. Without this the phone must be listening.
     pub fn with_push(mut self, endpoint: Option<String>) -> Result<Self> {
         self.push = Some(Arc::new(Push::new(endpoint)?));
@@ -88,7 +90,8 @@ impl Phone {
                 if let Err(e) = &pushed {
                     warn!("wake push failed ({e:#}); trying to connect anyway");
                 }
-                let deadline = Instant::now() + WAKE_CONNECT_TIMEOUT;
+                let timeout = if needs_tap(&url) { TAP_CONNECT_TIMEOUT } else { WAKE_CONNECT_TIMEOUT };
+                let deadline = Instant::now() + timeout;
                 loop {
                     let left = deadline.saturating_duration_since(Instant::now());
                     match self.connect_once(left).await {
@@ -150,7 +153,7 @@ impl Phone {
     }
 }
 
-/// The phone's UnifiedPush endpoint and the HTTP client to wake it.
+/// The phone's push endpoint and the HTTP client to wake it.
 struct Push {
     endpoint: std::sync::Mutex<Option<String>>,
     http: reqwest::Client,
@@ -191,12 +194,18 @@ impl Push {
     }
 
     async fn post_wake(&self, url: &str) -> Result<()> {
-        self.http
-            .post(url)
-            .header("TTL", "60")
-            .header("Urgency", "high")
-            .body("wake")
-            .send()
+        let req = self.http.post(url).header("TTL", "60").header("Urgency", "high");
+        let req = if needs_tap(url) {
+            // Shown by the ntfy app; tapping it opens phonetpm.
+            req.header("X-Title", "phonetpm")
+                .header("X-Click", "phonetpm://wake")
+                .header("X-Priority", "high")
+                .header("X-Tags", "key")
+                .body("Tap to approve a phonetpm request")
+        } else {
+            req.body("wake")
+        };
+        req.send()
             .await
             .and_then(reqwest::Response::error_for_status)
             // Whoever knows the URL can wake the phone.
@@ -235,6 +244,12 @@ impl Push {
             warn!("saving push endpoint: {e:#}");
         }
     }
+}
+
+/// Whether the endpoint is a plain ntfy topic, whose notification the user has
+/// to tap. The phone marks those with the fragment `#tap`, which is not sent.
+fn needs_tap(url: &str) -> bool {
+    reqwest::Url::parse(url).is_ok_and(|u| u.fragment() == Some("tap"))
 }
 
 /// Accepts a push endpoint only if it is an `https` URL; anything else is
@@ -303,6 +318,43 @@ mod tests {
             .downcast::<noq::crypto::rustls::HandshakeData>()
             .ok()?
             .negotiated_key_exchange_group
+    }
+
+    /// The request `post_wake` sends to `path`, in lower case.
+    async fn wake_request(path: &str) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}{path}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req = Vec::new();
+            loop {
+                let mut chunk = [0u8; 4096];
+                let n = sock.read(&mut chunk).await.unwrap();
+                assert!(n > 0, "connection closed early");
+                req.extend_from_slice(&chunk[..n]);
+                let text = String::from_utf8(req.clone()).unwrap().to_ascii_lowercase();
+                let Some((head, body)) = text.split_once("\r\n\r\n") else { continue };
+                let length = format!("content-length: {}", body.len());
+                if head.lines().any(|l| l == length) {
+                    sock.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n").await.unwrap();
+                    return text;
+                }
+            }
+        });
+        Push::new(None).unwrap().post_wake(&url).await.unwrap();
+        server.await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn only_tap_endpoints_get_a_notification() {
+        let tap = wake_request("/topic#tap").await;
+        assert!(tap.starts_with("post /topic http/1.1\r\n"), "{tap}");
+        assert!(tap.contains("\r\nx-click: phonetpm://wake\r\n"), "{tap}");
+        assert!(tap.ends_with("\r\n\r\ntap to approve a phonetpm request"), "{tap}");
+        let plain = wake_request("/up123?up=1").await;
+        assert!(!plain.contains("\r\nx-"), "{plain}");
+        assert!(plain.ends_with("\r\n\r\nwake"), "{plain}");
     }
 
     #[tokio::test]

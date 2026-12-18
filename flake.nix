@@ -52,7 +52,7 @@
         # Skip crane's extra `cargo check` of the dependencies.
         cargoCheckCommand = "true";
         # The macOS build sandbox does not allow binding sockets.
-        cargoTestExtraArgs = pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isDarwin "-- --skip=link_negotiates_x25519mlkem768";
+        cargoTestExtraArgs = pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isDarwin "-- --skip=link_negotiates_x25519mlkem768 --skip=only_tap_endpoints_get_a_notification";
         meta = {
           description = "phone as a biometric ssh-agent / age backend (host side)";
           license = pkgs.lib.licenses.mit;

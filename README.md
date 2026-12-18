@@ -148,6 +148,10 @@ The push carries no data, and the push server only learns that this host
 wants to talk to the phone. If the distributor is uninstalled, the app falls
 back to listening permanently.
 
+A phone whose push endpoint is a plain ntfy topic marks it with `#tap` (never
+sent to the server). The daemon then sends a notification that opens the app
+when tapped, and waits up to 60 s instead.
+
 Pairing changed the wire format (`Paired` now carries the push endpoint), so
 the host and the app need to be updated together. The host only stores and
 POSTs to `https` push URLs and does not follow redirects.
