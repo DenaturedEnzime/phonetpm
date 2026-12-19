@@ -41,6 +41,7 @@
         targets = [ "aarch64-linux-android" "x86_64-linux-android" ];
       };
       hostSystems = [ "x86_64-linux" "aarch64-linux" "aarch64-darwin" ];
+      darwinPkgs = import nixpkgs { system = "aarch64-darwin"; overlays = [ rust-overlay.overlays.default ]; };
       # Host binaries (`phonetpm`, `age-plugin-phone`); the Android app is built in the devShell.
       # Built with crane so that a source change does not rebuild the dependencies.
       phonetpm = pkgs: (crane.mkLib pkgs).buildPackage {
@@ -100,6 +101,18 @@
         ANDROID_NDK_HOME = "${sdk}/ndk/${ndkVersion}";
         JAVA_HOME = pkgs.jdk17;
         GRADLE_OPTS = "-Dorg.gradle.project.android.aapt2FromMavenOverride=${sdk}/build-tools/${buildTools}/aapt2";
+      };
+
+      # iOS: mkShellNoCC keeps nixpkgs' compiler and macOS SDK out, so cargo
+      # and xcodebuild use Xcode's toolchain and iOS SDKs.
+      devShells.aarch64-darwin.default = darwinPkgs.mkShellNoCC {
+        packages = [
+          (darwinPkgs.rust-bin.stable.latest.default.override {
+            extensions = [ "rust-src" "rust-analyzer" ];
+            targets = [ "aarch64-apple-ios" "aarch64-apple-ios-sim" "x86_64-apple-ios" ];
+          })
+          darwinPkgs.xcodegen
+        ];
       };
     };
 }
