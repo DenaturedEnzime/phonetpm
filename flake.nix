@@ -79,11 +79,130 @@
         # strip and patchelf are for host binaries.
         dontFixup = true;
       };
+
+      # crane for the iOS libraries: rust-overlay's minimal
+      # toolchain (no docs, clippy or rustfmt to download and cache) with the
+      # given targets, the vendored dependencies and uniffi-bindgen.
+      mobileCrane = pkgs: targets:
+        let
+          craneLib = ((crane.mkLib pkgs).overrideToolchain (p: p.rust-bin.stable.latest.minimal.override {
+            inherit targets;
+          })).overrideScope (final: prev: {
+            # crane's helper, crane-utils, is built with nixpkgs' rustc and
+            # cargo by default. Build it with this toolchain, so the builds
+            # need no second Rust toolchain.
+            craneUtils = prev.craneUtils.override {
+              rustPlatform = pkgs.makeRustPlatform { inherit (final) cargo rustc; };
+            };
+          });
+          version = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).workspace.package.version;
+          src = craneLib.cleanCargoSource ./.;
+          # askama_derive resolves symlinks in askama.toml's path but not in the
+          # path of the file that includes it, so the relative path it computes
+          # breaks through crane's per-crate vendor symlinks (uniffi_bindgen's
+          # templates). Keep the path as given.
+          cargoVendorDir = craneLib.vendorCargoDeps {
+            inherit src;
+            overrideVendorCargoPackage = p: drv:
+              if p.name == "askama_derive" then
+                drv.overrideAttrs (old: {
+                  postPatch = (old.postPatch or "") + ''
+                    substituteInPlace src/config.rs \
+                      --replace-fail 'Ok((content, filename.canonicalize().ok()))' \
+                                     'Ok((content, Some(filename)))'
+                  '';
+                })
+              else drv;
+          };
+        in
+        {
+          inherit craneLib src cargoVendorDir version;
+          uniffi-bindgen = craneLib.buildPackage {
+            inherit src cargoVendorDir version;
+            pname = "uniffi-bindgen";
+            strictDeps = true;
+            cargoExtraArgs = "--locked -p uniffi-bindgen";
+            doCheck = false;
+          };
+        };
+
+      # iOS static libraries built with crane: each target's dependencies are a
+      # derivation of their own, so they are only rebuilt when Cargo.lock or
+      # the toolchain changes. Impure: C code and links for iOS need Xcode's
+      # clang and SDKs from /Applications, so these need the build sandbox off
+      # or relaxed (__noChroot).
+      iosPackages =
+        let
+          inherit (mobileCrane darwinPkgs [ "aarch64-apple-ios" "aarch64-apple-ios-sim" ])
+            craneLib src cargoVendorDir version uniffi-bindgen;
+          lib = darwinPkgs.lib;
+          iosLib = target:
+            let
+              v = lib.replaceStrings [ "-" ] [ "_" ] target;
+              args = {
+                inherit src cargoVendorDir version;
+                pname = "phonetpm-mobile-${target}";
+                strictDeps = true;
+                cargoExtraArgs = "--locked -p phonetpm-mobile --lib";
+                CARGO_BUILD_TARGET = target;
+                doCheck = false;
+                # Skip crane's extra `cargo check` pass over the dependencies.
+                cargoCheckCommand = "true";
+                __noChroot = true;
+                preBuild = ''
+                  # nixpkgs' macOS SDK and wrapped clang cannot build for iOS.
+                  unset SDKROOT DEVELOPER_DIR
+                  # Xcode's tools expect a writable home.
+                  export HOME=$TMPDIR
+                  # cc-rs runs `xcrun` from PATH; shadow the xcbuild one that
+                  # nixpkgs' SDK provides, which knows no iOS SDKs.
+                  mkdir -p $TMPDIR/xcode-bin
+                  ln -sf /usr/bin/xcrun $TMPDIR/xcode-bin/xcrun
+                  export PATH=$TMPDIR/xcode-bin:$PATH
+                  export IPHONEOS_DEPLOYMENT_TARGET=16.0
+                  export CC_${v}=$(/usr/bin/xcrun -f clang)
+                  export AR_${v}=$(/usr/bin/xcrun -f ar)
+                  export CARGO_TARGET_${lib.toUpper v}_LINKER=$CC_${v}
+                '';
+              };
+              deps = craneLib.buildDepsOnly args;
+            in
+            {
+              inherit deps;
+              a = craneLib.buildPackage (args // {
+                cargoArtifacts = deps;
+                installPhaseCommand = ''
+                  install -Dm644 target/${target}/release/libphonetpm_mobile.a -t $out/lib
+                '';
+              });
+            };
+          device = iosLib "aarch64-apple-ios";
+          sim = iosLib "aarch64-apple-ios-sim";
+        in
+        {
+          inherit uniffi-bindgen;
+          ios-deps-device = device.deps;
+          ios-lib-device = device.a;
+          ios-deps-sim = sim.deps;
+          ios-lib-sim = sim.a;
+          # Swift bindings, header and module map, from the metadata in the
+          # device library. uniffi-bindgen runs `cargo metadata` in the
+          # workspace; --metadata-no-deps keeps that offline.
+          ios-bindings = darwinPkgs.runCommand "phonetpm-ios-bindings-${version}" {
+            nativeBuildInputs = [ uniffi-bindgen craneLib.cargo ];
+          } ''
+            export HOME=$TMPDIR
+            cd ${src}
+            uniffi-bindgen generate --metadata-no-deps --no-format --language swift \
+              --out-dir $out ${device.a}/lib/libphonetpm_mobile.a
+          '';
+        };
     in
     {
       packages = nixpkgs.lib.genAttrs hostSystems (s: {
         default = phonetpm nixpkgs.legacyPackages.${s};
-      } // nixpkgs.lib.optionalAttrs (s == system) { inherit android-libs; });
+      } // nixpkgs.lib.optionalAttrs (s == system) { inherit android-libs; }
+        // nixpkgs.lib.optionalAttrs (s == "aarch64-darwin") iosPackages);
 
       devShells.${system}.default = pkgs.mkShell {
         packages = [
