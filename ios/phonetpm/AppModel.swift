@@ -39,18 +39,23 @@ final class AppModel: @unchecked Sendable {
         window.onClose = { [broker] in broker.denyPairing() }
     }
 
-    private static let installedKey = "installed"
-
     /// iOS keeps Keychain items when an app is deleted, so a reinstall would
-    /// still trust the old hosts. UserDefaults goes with the app: no marker
+    /// still trust the old hosts. The app's files go with it: no marker file
     /// means a fresh install, and the old items are wiped, as on Android.
+    /// Not UserDefaults: iOS may prewarm the app after a reboot, before the
+    /// first unlock, when UserDefaults reads as empty and every key would be
+    /// lost. Whether a file exists can be told even then.
     private static func forgetPreviousInstall() {
-        let defaults = UserDefaults.standard
-        guard !defaults.bool(forKey: installedKey) else { return }
+        let files = FileManager.default
+        guard let dir = try? files.url(
+            for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true
+        ) else { return }
+        let marker = dir.appendingPathComponent("installed").path
+        guard !files.fileExists(atPath: marker) else { return }
         for account in [Identity.account, PairedHosts.account, KeyStore.account, PushSettings.account] {
             try? Keychain.delete(account)
         }
-        defaults.set(true, forKey: installedKey)
+        files.createFile(atPath: marker, contents: nil, attributes: [.protectionKey: FileProtectionType.none])
     }
 
     /// Approves a pairing after the device owner authenticates (Face ID,
