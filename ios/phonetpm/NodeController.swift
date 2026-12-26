@@ -189,6 +189,8 @@ final class NodeController: ObservableObject {
         if backgroundTask == .invalid {
             backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "phonetpm requests") {
                 self.stopNow()
+                // Out of time: iOS kills an app that holds on to the task.
+                self.endBackgroundTask()
             }
         }
         scheduleStop(after: Self.grace)
@@ -219,12 +221,21 @@ final class NodeController: ObservableObject {
         // No answer could reach a host once the endpoint is gone. These are
         // recorded as failed, not as the user's refusal.
         app.broker.abandonAll()
-        if let n = node {
-            node = nil
-            state = .stopped
-            DispatchQueue.global(qos: .utility).async { n.stop() }
+        guard let n = node else {
+            endBackgroundTask()
+            return
         }
-        endBackgroundTask()
+        node = nil
+        state = .stopped
+        // iOS may suspend the app as soon as the background task ends, so end
+        // it only once the endpoint is closed and the hosts were told.
+        let task = backgroundTask
+        DispatchQueue.global(qos: .userInitiated).async {
+            n.stop()
+            DispatchQueue.main.async {
+                if self.backgroundTask == task { self.endBackgroundTask() }
+            }
+        }
     }
 
     private func endBackgroundTask() {
