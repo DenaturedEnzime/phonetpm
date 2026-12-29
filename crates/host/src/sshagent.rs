@@ -373,16 +373,23 @@ mod tests {
     #[test]
     fn describes_userauth_requests() {
         // RFC 4252 section 7 signed data for publickey authentication.
-        let mut data = Vec::new();
-        put_string(&mut data, &[0x11; 32]);
-        data.push(SSH_MSG_USERAUTH_REQUEST);
-        put_string(&mut data, b"alice");
-        put_string(&mut data, b"ssh-connection");
-        put_string(&mut data, b"publickey");
-        data.push(1);
-        put_string(&mut data, KEY_TYPE.as_bytes());
-        put_string(&mut data, b"keyblob");
-        assert_eq!(describe(&data).unwrap(), "SSH login as alice");
+        let signed = |method: &[u8]| {
+            let mut data = Vec::new();
+            put_string(&mut data, &[0x11; 32]);
+            data.push(SSH_MSG_USERAUTH_REQUEST);
+            put_string(&mut data, b"alice");
+            put_string(&mut data, b"ssh-connection");
+            put_string(&mut data, method);
+            data.push(1);
+            put_string(&mut data, KEY_TYPE.as_bytes());
+            put_string(&mut data, b"keyblob");
+            data
+        };
+        assert_eq!(describe(&signed(b"publickey")).as_deref(), Some("SSH login as alice"));
+        // OpenSSH's PROTOCOL section 3.1: the same plus the server's host key.
+        let mut hostbound = signed(b"publickey-hostbound-v00@openssh.com");
+        put_string(&mut hostbound, b"hostkeyblob");
+        assert_eq!(describe(&hostbound).as_deref(), Some("SSH login as alice"));
 
         let mut other = Vec::new();
         put_string(&mut other, &[0x11; 32]);
