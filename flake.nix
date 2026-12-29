@@ -32,6 +32,10 @@
         includeSystemImages = false;
       };
       sdk = "${android.androidsdk}/libexec/android-sdk";
+      src = nixpkgs.lib.fileset.toSource {
+        root = ./.;
+        fileset = nixpkgs.lib.fileset.unions [ ./Cargo.toml ./Cargo.lock ./crates ];
+      };
       rust = pkgs.rust-bin.stable.latest.default.override {
         extensions = [ "rust-src" "rust-analyzer" ];
         targets = [ "aarch64-linux-android" "x86_64-linux-android" ];
@@ -41,10 +45,7 @@
       # Built with crane so that a source change does not rebuild the dependencies.
       phonetpm = pkgs: (crane.mkLib pkgs).buildPackage {
         pname = "phonetpm";
-        src = pkgs.lib.fileset.toSource {
-          root = ./.;
-          fileset = pkgs.lib.fileset.unions [ ./Cargo.toml ./Cargo.lock ./crates ];
-        };
+        inherit src;
         # The tests build a reqwest client, which needs CA certificates.
         nativeCheckInputs = [ pkgs.cacert ];
         cargoExtraArgs = "--locked -p phonetpm";
@@ -59,11 +60,29 @@
           platforms = hostSystems;
         };
       };
+      # The libraries of the Android app. uniffi-bindgen reads the static one,
+      # as stripping removes its metadata from the shared ones.
+      android-libs = ((crane.mkLib pkgs).overrideToolchain rust).buildPackage {
+        pname = "phonetpm-android-libs";
+        inherit src;
+        nativeBuildInputs = [ pkgs.cargo-ndk ];
+        ANDROID_NDK_HOME = "${sdk}/ndk/${ndkVersion}";
+        buildPhaseCargoCommand = "cargo ndk -t arm64-v8a -t x86_64 build --locked --release -p phonetpm-mobile --lib";
+        doCheck = false;
+        doNotPostBuildInstallCargoBinaries = true;
+        installPhaseCommand = ''
+          install -D -t $out/jniLibs/arm64-v8a target/aarch64-linux-android/release/libphonetpm_mobile.so
+          install -D -t $out/jniLibs/x86_64 target/x86_64-linux-android/release/libphonetpm_mobile.so
+          install -D -t $out/lib target/aarch64-linux-android/release/libphonetpm_mobile.a
+        '';
+        # strip and patchelf are for host binaries.
+        dontFixup = true;
+      };
     in
     {
       packages = nixpkgs.lib.genAttrs hostSystems (s: {
         default = phonetpm nixpkgs.legacyPackages.${s};
-      });
+      } // nixpkgs.lib.optionalAttrs (s == system) { inherit android-libs; });
 
       devShells.${system}.default = pkgs.mkShell {
         packages = [
