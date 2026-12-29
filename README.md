@@ -136,8 +136,9 @@ distributor installed, the app only runs while hosts need it:
    The Home tab then says "Asleep, woken by hosts via UnifiedPush".
 3. Pair (or, for an existing pairing, let the daemon connect once while the
    app is open). The phone hands its push endpoint URL to the host, which
-   stores it as `push_endpoint` in `~/.config/phonetpm/config.toml` and
-   refreshes it on every connection.
+   stores it as `push_endpoint` in `~/.config/phonetpm/config.toml` (on macOS
+   `~/Library/Application Support/phonetpm/config.toml`) and refreshes it on
+   every connection.
 
 When a request comes in and there is no live connection, the daemon POSTs
 `wake` to that URL, the distributor wakes the app, and the app starts the
