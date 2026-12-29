@@ -30,7 +30,7 @@ age ──age-plugin-phone─┘   (control.sock)                 BiometricPromp
 
 ## Build
 
-The host binaries are a flake package for x86_64/aarch64 Linux and Darwin:
+The host binaries are a flake package for x86_64/aarch64 Linux and aarch64 Darwin:
 
 ```sh
 nix build github:lassulus/phonetpm         # result/bin/{phonetpm,age-plugin-phone}
