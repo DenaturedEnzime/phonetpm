@@ -44,6 +44,8 @@
           root = ./.;
           fileset = pkgs.lib.fileset.unions [ ./Cargo.toml ./Cargo.lock ./crates ];
         };
+        # The tests build a reqwest client, which needs CA certificates.
+        nativeCheckInputs = [ pkgs.cacert ];
         cargoLock.lockFile = ./Cargo.lock;
         cargoBuildFlags = [ "-p" "phonetpm" ];
         cargoTestFlags = [ "-p" "phonetpm" ];
