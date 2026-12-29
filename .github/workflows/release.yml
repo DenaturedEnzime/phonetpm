@@ -1,9 +1,12 @@
 name: release
 
+# Only v* tags are signed and published, see the jobs below. Everything else
+# just builds.
 on:
   push:
+    branches: [main]
     tags: ["v*"]
-  # Builds only: signing and publishing are restricted to tag refs below.
+  pull_request:
   workflow_dispatch:
 
 permissions: {}
