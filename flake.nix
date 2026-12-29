@@ -7,9 +7,10 @@
       url = "github:oxalica/rust-overlay";
       inputs.nixpkgs.follows = "nixpkgs";
     };
+    crane.url = "github:ipetkov/crane";
   };
 
-  outputs = { self, nixpkgs, rust-overlay }:
+  outputs = { self, nixpkgs, rust-overlay, crane }:
     let
       system = "x86_64-linux";
       pkgs = import nixpkgs {
@@ -37,20 +38,20 @@
       };
       hostSystems = [ "x86_64-linux" "aarch64-linux" "aarch64-darwin" ];
       # Host binaries (`phonetpm`, `age-plugin-phone`); the Android app is built in the devShell.
-      phonetpm = pkgs: pkgs.rustPlatform.buildRustPackage {
+      # Built with crane so that a source change does not rebuild the dependencies.
+      phonetpm = pkgs: (crane.mkLib pkgs).buildPackage {
         pname = "phonetpm";
-        version = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).workspace.package.version;
         src = pkgs.lib.fileset.toSource {
           root = ./.;
           fileset = pkgs.lib.fileset.unions [ ./Cargo.toml ./Cargo.lock ./crates ];
         };
         # The tests build a reqwest client, which needs CA certificates.
         nativeCheckInputs = [ pkgs.cacert ];
-        cargoLock.lockFile = ./Cargo.lock;
-        cargoBuildFlags = [ "-p" "phonetpm" ];
-        cargoTestFlags = [ "-p" "phonetpm" ];
+        cargoExtraArgs = "--locked -p phonetpm";
+        # Skip crane's extra `cargo check` of the dependencies.
+        cargoCheckCommand = "true";
         # The macOS build sandbox does not allow binding sockets.
-        checkFlags = pkgs.lib.optional pkgs.stdenv.hostPlatform.isDarwin "--skip=link_negotiates_x25519mlkem768";
+        cargoTestExtraArgs = pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isDarwin "-- --skip=link_negotiates_x25519mlkem768";
         meta = {
           description = "phone as a biometric ssh-agent / age backend (host side)";
           license = pkgs.lib.licenses.mit;
