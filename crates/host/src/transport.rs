@@ -305,6 +305,14 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn wake_errors_omit_the_push_url() {
+        let push = Push::new(None).unwrap();
+        // Nothing listens on port 1.
+        let err = push.post_wake("http://127.0.0.1:1/secret-topic").await.unwrap_err();
+        assert!(!format!("{err:#}").contains("secret-topic"), "{err:#}");
+    }
+
+    #[tokio::test]
     async fn link_negotiates_x25519mlkem768() {
         let (server, client) = (local_endpoint().await, local_endpoint().await);
         let accept = tokio::spawn({
