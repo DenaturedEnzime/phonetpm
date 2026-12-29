@@ -198,9 +198,10 @@ impl Push {
             .body("wake")
             .send()
             .await
-            .context("sending push")?
-            .error_for_status()
-            .context("push server")?;
+            .and_then(reqwest::Response::error_for_status)
+            // Whoever knows the URL can wake the phone.
+            .map_err(reqwest::Error::without_url)
+            .context("sending push")?;
         Ok(())
     }
 
