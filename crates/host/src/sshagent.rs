@@ -106,7 +106,7 @@ fn describe(data: &[u8]) -> Option<String> {
             format!("ssh-keygen signature, namespace {ns}")
         }
     } else {
-        // string session_id || byte 50 || string user || string service || string "publickey" || ...
+        // string session_id || byte 50 || string user || string service || string method || ...
         let mut rest = data;
         get_string(&mut rest)?;
         let (&msg, mut rest) = rest.split_first()?;
@@ -115,7 +115,8 @@ fn describe(data: &[u8]) -> Option<String> {
         }
         let user = get_string(&mut rest)?;
         get_string(&mut rest)?;
-        if get_string(&mut rest)? != b"publickey" {
+        // OpenSSH 8.9 and later use the second method with each other.
+        if !matches!(get_string(&mut rest)?, b"publickey" | b"publickey-hostbound-v00@openssh.com") {
             return None;
         }
         format!("SSH login as {}", String::from_utf8_lossy(user))
