@@ -49,6 +49,8 @@
         cargoLock.lockFile = ./Cargo.lock;
         cargoBuildFlags = [ "-p" "phonetpm" ];
         cargoTestFlags = [ "-p" "phonetpm" ];
+        # The macOS build sandbox does not allow binding sockets.
+        checkFlags = pkgs.lib.optional pkgs.stdenv.hostPlatform.isDarwin "--skip=link_negotiates_x25519mlkem768";
         meta = {
           description = "phone as a biometric ssh-agent / age backend (host side)";
           license = pkgs.lib.licenses.mit;
