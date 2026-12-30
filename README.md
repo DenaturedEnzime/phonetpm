@@ -273,6 +273,60 @@ libraries and bindings from the flake's crane packages (release, arm64
 simulator only) instead of cargo; these use Xcode from outside the store, so
 they need `sandbox = relaxed` (or off) in `nix.conf`.
 
+### TestFlight
+
+`.github/workflows/testflight.yml` builds, signs and uploads the app for your
+own App Store Connect team. It only runs when started by hand on `main`, and
+needs:
+
+- an app record in App Store Connect for your app id, and an internal testing
+  group;
+- the repository variable `IOS_BUNDLE_ID`: that app id;
+- an environment `testflight` with
+  - the variables `APPLE_TEAM_ID`, `ASC_KEY_ID` and `ASC_ISSUER_ID`;
+  - the secret `ASC_KEY`: the contents of the `.p8` file of a team API key
+    with the Developer role;
+  - the secrets `DIST_KEY`, `DIST_CERT` and `APP_STORE_PROFILE`, made as below.
+
+Create the environment first: GitHub makes a missing one without any protection
+when a workflow asks for it. Whoever has these secrets can put another app in
+place of this one, so let the environment require your approval and allow only
+`main`, turn off its administrator bypass, and keep the secrets nowhere else.
+
+Make the signing key in bash or zsh, with the GitHub CLI signed in and `REPO`
+set to your `OWNER/REPO`. The key goes straight to GitHub and is never in a
+file:
+
+```sh
+key=$(openssl genrsa 2048)
+printf '%s\n' "$key" | gh secret set DIST_KEY --env testflight --repo "$REPO" &&
+  printf '%s\n' "$key" |
+  openssl req -new -key /dev/stdin -subj "/CN=phonetpm" -out dist.certSigningRequest
+unset key
+```
+
+On developer.apple.com, create an *Apple Distribution* certificate with
+`dist.certSigningRequest`, then an *App Store Connect* profile for your app id
+and that certificate. Save them as `distribution.cer` and
+`phonetpm.mobileprovision`:
+
+```sh
+openssl base64 -in distribution.cer | gh secret set DIST_CERT --env testflight --repo "$REPO"
+openssl base64 -in phonetpm.mobileprovision |
+  gh secret set APP_STORE_PROFILE --env testflight --repo "$REPO"
+```
+
+GitHub does not show secrets again, so there is no other copy of the key. The
+certificate and the profile last a year. To renew them, start over with a new
+key.
+
+The logs of a public repository are public. The workflow keeps the legal name in
+the certificate and the profile out of them, but they show the app, team, key
+and issuer ids.
+
+A build stops opening 90 days after its upload. Installing a newer one over it
+keeps keys and paired hosts, but deleting the app loses them.
+
 ### Wake-up via ntfy
 
 iOS has no UnifiedPush. Instead, the ntfy iOS app receives the host's push,

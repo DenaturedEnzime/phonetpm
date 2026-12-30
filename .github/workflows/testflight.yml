@@ -1,0 +1,229 @@
+name: testflight
+
+# Uploads the iPhone app to TestFlight, for internal testers only. The README
+# lists the settings it needs. The jobs check the branch themselves too, in case
+# the environment does not.
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  # Runs all third-party code (cargo crates, Nix, XcodeGen) and therefore gets
+  # no secrets.
+  build:
+    if: github.ref == 'refs/heads/main'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ios.yml
+
+  # The only job that sees the signing and upload keys. It checks out and runs no
+  # repository code. The `testflight` environment makes it wait for approval
+  # (repository settings).
+  #
+  # Logs of a public repository are public, and the certificate and the profile
+  # contain the account holder's legal name, which Xcode prints in some errors.
+  # Masking misses other spellings of it, so the output of xcodebuild and altool
+  # stays hidden, except for fixed phrases and codes.
+  upload:
+    needs: build
+    if: github.ref == 'refs/heads/main'
+    runs-on: macos-26 # as in ios.yml
+    environment: testflight
+    permissions: {}
+    env:
+      TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+      BUNDLE_ID: ${{ vars.IOS_BUNDLE_ID }}
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: unsigned-archive
+
+      - name: Import key, certificate and profile
+        env:
+          DIST_KEY: ${{ secrets.DIST_KEY }}
+          DIST_CERT: ${{ secrets.DIST_CERT }}
+          APP_STORE_PROFILE: ${{ secrets.APP_STORE_PROFILE }}
+        run: |
+          set -euo pipefail
+          umask 077
+          fail() { echo "$1" >&2; exit 1; }
+          # Not Homebrew's, which comes first on the runner: macOS may not import
+          # the PKCS #12 files of OpenSSL 4.
+          openssl() { /usr/bin/openssl "$@"; }
+          : "${TEAM_ID:?variable missing}" "${BUNDLE_ID:?variable missing}"
+          : "${DIST_KEY:?secret missing}" "${DIST_CERT:?secret missing}"
+          : "${APP_STORE_PROFILE:?secret missing}"
+          work="$RUNNER_TEMP/signing"
+          keychain="$work/signing.keychain-db"
+          mkdir "$work"
+
+          printf '%s\n' "$DIST_CERT" | base64 -d 2> /dev/null |
+            openssl x509 -inform DER -out "$work/dist.pem" 2> /dev/null ||
+            fail "DIST_CERT is not a .cer file in base64"
+          bad_profile="APP_STORE_PROFILE is not a .mobileprovision file in base64"
+          printf '%s\n' "$APP_STORE_PROFILE" | base64 -d 2> /dev/null > "$work/profile.mobileprovision" ||
+            fail "$bad_profile"
+          security cms -D -i "$work/profile.mobileprovision" -o "$work/profile.plist" 2> /dev/null ||
+            fail "$bad_profile"
+
+          subject() {
+            openssl x509 -in "$work/dist.pem" -noout -subject -nameopt multiline,utf8,-esc_msb |
+              sed -n "s/^ *$1 *= //p"
+          }
+          profile() { plutil -extract "$1" raw "$work/profile.plist"; }
+          common_name=$(subject commonName)
+          uuid=$(profile UUID)
+          for value in "$common_name" "$(subject organizationName)" "$(profile TeamName)" \
+            "$(profile Name)" "$uuid"; do
+            if [[ -n $value ]]; then echo "::add-mask::$value"; fi
+          done
+
+          # The marker is Apple's "iPhone Software Submission Signing".
+          [[ $common_name == "Apple Distribution: "* &&
+            $(openssl x509 -in "$work/dist.pem" -noout -text) == *1.2.840.113635.100.6.1.4:* ]] ||
+            fail "DIST_CERT is not an Apple Distribution certificate"
+          [[ $(subject organizationalUnitName) == "$TEAM_ID" ]] ||
+            fail "DIST_CERT is for another team than APPLE_TEAM_ID"
+          openssl x509 -in "$work/dist.pem" -noout -checkend 0 > /dev/null ||
+            fail "DIST_CERT has expired"
+          printf '%s\n' "$DIST_KEY" > "$work/dist.key"
+          public_key=$(openssl pkey -in "$work/dist.key" -passin pass: -pubout 2> /dev/null) ||
+            fail "DIST_KEY is not a private key in PEM format, without a password"
+          [[ $(openssl x509 -in "$work/dist.pem" -noout -pubkey) == "$public_key" ]] ||
+            fail "DIST_CERT does not belong to DIST_KEY"
+
+          # Together as PKCS #12, which lets codesign use the key. Passwords go
+          # through stdin, so that they are not in the process list. The old
+          # algorithms are the ones every macOS imports, and the file is deleted
+          # right after.
+          password=$(openssl rand -hex 24)
+          printf '%s\n' "$password" | openssl pkcs12 -export -passout stdin \
+            -keypbe PBE-SHA1-3DES -certpbe PBE-SHA1-3DES -macalg sha1 \
+            -inkey "$work/dist.key" -in "$work/dist.pem" -out "$work/dist.p12"
+          printf '%s\n' \
+            "create-keychain -p $password \"$keychain\"" \
+            "set-keychain-settings \"$keychain\"" \
+            "unlock-keychain -p $password \"$keychain\"" \
+            "import \"$work/dist.p12\" -k \"$keychain\" -f pkcs12 -P $password -T /usr/bin/codesign" \
+            "set-key-partition-list -S apple-tool:,apple: -s -k $password \"$keychain\"" |
+            security -i > /dev/null || fail "macOS could not import the key with its certificate"
+          rm "$work/dist.key" "$work/dist.p12"
+          security find-identity -v -p codesigning "$keychain" |
+            sed -n 's/^ *[0-9]*) \([0-9A-F]\{40\}\) .*/\1/p' > "$work/identity"
+          [[ $(wc -l < "$work/identity") -eq 1 ]] ||
+            fail "macOS does not accept DIST_CERT: not issued by Apple, or not valid now"
+          # xcodebuild only finds certificates in the listed keychains.
+          security list-keychains -d user -s "$keychain"
+
+          profiles="$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles"
+          mkdir -p "$profiles"
+          cp "$work/profile.mobileprovision" "$profiles/$uuid.mobileprovision"
+
+      - name: Sign
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/signing"
+          shasum -a 256 phonetpm.xcarchive.tar
+          # Away from the export, so that nothing in the archive can redirect it.
+          mkdir "$RUNNER_TEMP/archive"
+          tar -xf phonetpm.xcarchive.tar -C "$RUNNER_TEMP/archive"
+          options="$work/options.plist"
+          plutil -create xml1 "$options"
+          plutil -insert method -string app-store-connect "$options"
+          plutil -insert destination -string export "$options"
+          plutil -insert teamID -string "$TEAM_ID" "$options"
+          plutil -insert signingStyle -string manual "$options"
+          plutil -insert signingCertificate -string "$(cat "$work/identity")" "$options"
+          plutil -insert provisioningProfiles -json \
+            "{\"$BUNDLE_ID\": \"$(plutil -extract UUID raw "$work/profile.plist")\"}" "$options"
+          plutil -insert testFlightInternalTestingOnly -bool true "$options"
+          plutil -insert manageAppVersionAndBuildNumber -bool false "$options"
+          if ! xcodebuild -exportArchive -archivePath "$RUNNER_TEMP/archive/phonetpm.xcarchive" \
+            -exportOptionsPlist "$options" -exportPath "$RUNNER_TEMP/export" > "$work/export.log" 2>&1; then
+            echo "xcodebuild could not export the app. Known phrases and codes in its log:" >&2
+            grep -oE 'Code=-?[0-9]+|errSec[A-Za-z]+|No Accounts|No signing certificate|No profiles for|requires a provisioning profile|include signing certificate|has expired' \
+              "$work/export.log" | sort -u >&2
+            exit 1
+          fi
+
+      - name: Check the signed app
+        run: |
+          set -euo pipefail
+          fail() { echo "$1" >&2; exit 1; }
+          work="$RUNNER_TEMP/signing"
+          ipa="$RUNNER_TEMP/export/phonetpm.ipa"
+          signed="$RUNNER_TEMP/signed"
+          mkdir "$signed"
+          ditto -x -k "$ipa" "$signed"
+          app="$signed/Payload/phonetpm.app"
+
+          # Signed with a distribution certificate that Apple issued to this team,
+          # as this app.
+          codesign --verify --strict -R="anchor apple generic and
+            certificate leaf[field.1.2.840.113635.100.6.1.4] exists and
+            certificate leaf[subject.OU] = \"$TEAM_ID\" and identifier \"$BUNDLE_ID\"" "$app"
+          [[ $(plutil -extract CFBundleIdentifier raw "$app/Info.plist") == "$BUNDLE_ID" ]] ||
+            fail "wrong bundle ID in Info.plist"
+
+          # An App Store profile for this app: the other kinds list devices or
+          # allow all of them.
+          security cms -D -i "$app/embedded.mobileprovision" -o "$signed/profile.plist"
+          field() { plutil -extract "$1" raw "$2"; }
+          [[ $(field UUID "$signed/profile.plist") == "$(field UUID "$work/profile.plist")" ]] ||
+            fail "the app has another profile than APP_STORE_PROFILE"
+          [[ $(field TeamIdentifier.0 "$signed/profile.plist") == "$TEAM_ID" ]] ||
+            fail "the profile is for another team"
+          [[ $(field Entitlements.application-identifier "$signed/profile.plist") == "$TEAM_ID.$BUNDLE_ID" ]] ||
+            fail "the profile is for another app"
+          for key in ProvisionedDevices ProvisionsAllDevices; do
+            ! plutil -extract "$key" xml1 -o /dev/null "$signed/profile.plist" > /dev/null ||
+              fail "not an App Store profile: it has $key"
+          done
+
+          # The app asks for nothing beyond what every App Store app has.
+          codesign -d --entitlements - --xml "$app" > "$signed/entitlements.plist" 2> /dev/null
+          plutil -convert json "$signed/entitlements.plist"
+          jq -e --arg team "$TEAM_ID" --arg id "$TEAM_ID.$BUNDLE_ID" '
+            ."application-identifier" == $id
+            and ."com.apple.developer.team-identifier" == $team
+            and (."get-task-allow" // false) == false
+            and (."keychain-access-groups" // [$id]) == [$id]
+            and (keys - ["application-identifier", "beta-reports-active",
+              "com.apple.developer.team-identifier", "get-task-allow",
+              "keychain-access-groups"]) == []
+          ' "$signed/entitlements.plist" > /dev/null ||
+            fail "unexpected entitlements: $(jq -c . "$signed/entitlements.plist")"
+          shasum -a 256 "$ipa"
+
+      # Before the upload key is there, and also after a failure.
+      - name: Delete key, certificate and profile
+        if: always()
+        run: |
+          keychain="$RUNNER_TEMP/signing/signing.keychain-db"
+          if [[ -e $keychain ]]; then security delete-keychain "$keychain"; fi
+          rm -rf "$RUNNER_TEMP/signing" "$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles"
+
+      - name: Upload
+        env:
+          ASC_KEY: ${{ secrets.ASC_KEY }}
+          ASC_KEY_ID: ${{ vars.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ vars.ASC_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          : "${ASC_KEY:?secret missing}" "${ASC_KEY_ID:?variable missing}"
+          : "${ASC_ISSUER_ID:?variable missing}"
+          key="$RUNNER_TEMP/AuthKey_$ASC_KEY_ID.p8"
+          log="$RUNNER_TEMP/upload.log"
+          trap 'rm -f "$key"' EXIT
+          (umask 077 && printf '%s\n' "$ASC_KEY" > "$key")
+          # Also looks for altool's own verdict, as some failures exit with 0.
+          if ! xcrun altool --upload-package "$RUNNER_TEMP/export/phonetpm.ipa" \
+            --api-key "$ASC_KEY_ID" --api-issuer "$ASC_ISSUER_ID" --p8-file-path "$key" > "$log" 2>&1 ||
+            ! grep -o 'UPLOAD SUCCEEDED' "$log"; then
+            echo "altool did not confirm the upload. Look in App Store Connect before running" \
+              "this again: the build may be there. Known phrases and codes in its log:" >&2
+            grep -oE 'Code=-?[0-9]+|\([0-9]{3,6}\)|status"? *[:=] *"?[0-9]{3}|(STATE|ENTITY|PARAMETER)_ERROR[A-Z0-9_.]*|NOT_AUTHORIZED|credentials are missing or invalid|No suitable application records|bundle version must be higher|already been used' \
+              "$log" | sort -u >&2
+            exit 1
+          fi
