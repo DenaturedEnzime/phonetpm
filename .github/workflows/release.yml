@@ -47,7 +47,7 @@ jobs:
         run: nix develop -c cargo test --workspace
 
       - name: Build Android native library + bindings
-        run: nix develop -c scripts/build-android-lib.sh
+        run: nix develop -c scripts/build-android-lib.sh --nix
 
       - name: Build unsigned APK
         run: nix develop -c gradle -p android --no-daemon assembleRelease
