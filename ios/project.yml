@@ -26,6 +26,8 @@ targets:
       base:
         # App ids are unique across all Apple teams: change this to your own.
         PRODUCT_BUNDLE_IDENTIFIER: dev.phonetpm.app
+        MARKETING_VERSION: 0.1.0
+        CURRENT_PROJECT_VERSION: 1
         TARGETED_DEVICE_FAMILY: "1"
         INFOPLIST_FILE: phonetpm/Info.plist
         GENERATE_INFOPLIST_FILE: NO
