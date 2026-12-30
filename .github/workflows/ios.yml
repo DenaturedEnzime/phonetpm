@@ -1,8 +1,10 @@
 name: ios
 
-# Compile check only: builds the iOS app unsigned, for a device and for the
-# simulator. Nothing is signed or published, and the job gets no secrets.
+# Builds the iOS app unsigned: a compile check for the simulator and a release
+# archive for devices, which testflight.yml signs and uploads. Nothing is signed
+# or published here, and the job gets no secrets.
 on:
+  workflow_call:
   workflow_dispatch:
   push:
     paths:
@@ -33,7 +35,9 @@ permissions: {}
 
 jobs:
   build:
-    # arm64, with Xcode preinstalled.
+    # arm64, with Xcode preinstalled. App Store Connect only takes apps built
+    # with Xcode 26 or later, and from April 2027 with 27 or later (the xcode-27
+    # runner).
     runs-on: macos-26
     permissions:
       contents: read
@@ -57,8 +61,10 @@ jobs:
       # crane's compiled dependencies. Keyed on the manifests and lockfiles
       # only, so a source change restores the dependencies and rebuilds just
       # phonetpm-mobile. No GC limit: on macOS the action then keeps the store
-      # as is.
+      # as is. Builds started by hand, TestFlight ones included, do without the
+      # cache, so that nothing in them comes from an earlier run.
       - uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569 # v7.0.2
+        if: github.event_name != 'workflow_dispatch'
         with:
           primary-key: nix-ios-${{ runner.os }}-${{ steps.month.outputs.month }}-${{ hashFiles('flake.nix', 'flake.lock', 'Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml') }}
           restore-prefixes-first-match: nix-ios-${{ runner.os }}-${{ steps.month.outputs.month }}-
@@ -76,10 +82,45 @@ jobs:
 
       # Outside Nix, so xcodebuild uses the runner's Xcode as is. The
       # simulator library is arm64 only.
-      - name: Build app (unsigned)
+      - name: Build app for the simulator
         run: |
           xcodebuild -version
-          for sdk in iphoneos iphonesimulator; do
-            xcodebuild -project ios/phonetpm.xcodeproj -target phonetpm \
-              -sdk "$sdk" -configuration Debug ARCHS=arm64 CODE_SIGNING_ALLOWED=NO build
+          xcodebuild -project ios/phonetpm.xcodeproj -scheme phonetpm \
+            -destination 'generic/platform=iOS Simulator' -configuration Debug \
+            ARCHS=arm64 CODE_SIGNING_ALLOWED=NO build
+
+      # App Store Connect refuses a build number it has seen before, hence the
+      # time. Set the IOS_BUNDLE_ID variable to build with your own app id.
+      - name: Archive app (unsigned)
+        env:
+          BUNDLE_ID: ${{ vars.IOS_BUNDLE_ID || 'dev.phonetpm.app' }}
+        run: |
+          xcodebuild -project ios/phonetpm.xcodeproj -scheme phonetpm \
+            -destination 'generic/platform=iOS' -configuration Release \
+            -archivePath phonetpm.xcarchive CODE_SIGNING_ALLOWED=NO \
+            PRODUCT_BUNDLE_IDENTIFIER="$BUNDLE_ID" \
+            CURRENT_PROJECT_VERSION="$(date -u +%Y%m%d%H%M)" archive
+
+      # What App Store Connect would refuse, or what signing at export needs.
+      - name: Check archive
+        run: |
+          app=phonetpm.xcarchive/Products/Applications/phonetpm.app
+          ls -l "$app"
+          for key in CFBundleIdentifier CFBundleShortVersionString CFBundleVersion \
+            MinimumOSVersion DTXcode DTSDKName CFBundleIcons.CFBundlePrimaryIcon.CFBundleIconName; do
+            printf '%s: ' "$key"
+            plutil -extract "$key" raw "$app/Info.plist"
           done
+          test -f "$app/Assets.car"
+          test -f "$app/PrivacyInfo.xcprivacy"
+          # Embedded frameworks would stay unsigned at export.
+          test ! -e "$app/Frameworks"
+          tar -cf phonetpm.xcarchive.tar phonetpm.xcarchive
+          shasum -a 256 phonetpm.xcarchive.tar
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: unsigned-archive
+          path: phonetpm.xcarchive.tar
+          if-no-files-found: error
+          retention-days: 7
