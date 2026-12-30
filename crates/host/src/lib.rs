@@ -1,5 +1,6 @@
 //! Host side of phonetpm: talks to the phone over iroh and exposes its keys
 //! as an ssh-agent and an age plugin.
+// CI test: this comment only changes a source file, to time a cached build.
 
 pub mod agekey;
 pub mod config;
