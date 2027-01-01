@@ -12,7 +12,7 @@ jobs:
   # Runs all third-party code (cargo crates, Nix, XcodeGen) and therefore gets
   # no secrets.
   build:
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/ios'
     permissions:
       contents: read
     uses: ./.github/workflows/ios.yml
@@ -27,7 +27,7 @@ jobs:
   # stays hidden, except for fixed phrases and codes.
   upload:
     needs: build
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/ios'
     runs-on: macos-26 # as in ios.yml
     environment: testflight
     permissions: {}
