@@ -46,10 +46,10 @@ final class Activity: @unchecked Sendable {
 
     var busy: Bool { lock.withLock { count > 0 } }
 
-    func run<T>(_ body: () -> T) -> T {
+    func run<T>(_ body: () throws -> T) rethrows -> T {
         lock.withLock { count += 1 }
         defer { lock.withLock { count -= 1 } }
-        return body()
+        return try body()
     }
 
     func runAsync<T>(_ body: () async throws -> T) async rethrows -> T {

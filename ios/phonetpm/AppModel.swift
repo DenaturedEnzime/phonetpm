@@ -78,6 +78,7 @@ final class AppModel: @unchecked Sendable {
             }
             guard ok else { return }
         } catch {
+            broker.explain(p, KeyStore.explain(error))
             return
         }
         // The window ran out while the sheet was up: that pairing is over.
@@ -127,9 +128,14 @@ final class AppModel: @unchecked Sendable {
         guard p.attach(ctx) else { return .denied }
         let reason = "\(p.action) with \(p.keyLabel ?? keyId) for \(p.host)"
         // Asked here rather than inside CryptoKit, whose errors for a
-        // cancelled prompt are not reliably LocalAuthentication ones: every
-        // failure here is the user saying no.
-        guard authenticating.run({ KeyStore.authorize(ctx, kind: kind, reason: reason) }) else { return .denied }
+        // cancelled prompt are not reliably LocalAuthentication ones. The host
+        // only learns that it was denied, whatever the reason.
+        do {
+            try authenticating.run { try KeyStore.authorize(ctx, kind: kind, reason: reason) }
+        } catch {
+            broker.explain(p, KeyStore.explain(error))
+            return .denied
+        }
         do {
             switch p.request {
             case let .sign(_, data, _):
@@ -142,6 +148,8 @@ final class AppModel: @unchecked Sendable {
         } catch let e as KeyStore.Failure {
             return .error(message: e.description)
         } catch {
+            // Face ID just passed, so most likely the key itself is refused.
+            broker.explain(p, "The Secure Enclave refused the key. Keys stop working when Face ID or Touch ID is set up again; then you need a new one. (\((error as NSError).domain) \((error as NSError).code))")
             if Self.isRefusal(error) { return .denied }
             // Details stay on the phone; the host only learns that it failed.
             return .error(message: "the Secure Enclave operation failed")

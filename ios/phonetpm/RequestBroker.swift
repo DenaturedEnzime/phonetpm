@@ -19,6 +19,7 @@ final class PendingRequest: Identifiable, @unchecked Sendable {
 
     private let lock = NSLock()
     private var result: Response?
+    private var failure: String?
     /// The context of the biometric prompt running for this request, if any.
     private var context: LAContext?
     private let done = DispatchSemaphore(value: 0)
@@ -61,6 +62,18 @@ final class PendingRequest: Identifiable, @unchecked Sendable {
     var decided: Bool { lock.withLock { result != nil } }
 
     var response: Response? { lock.withLock { result } }
+
+    /// Why Face ID / Touch ID or the key failed for this request, if it did.
+    var reason: String? { lock.withLock { failure } }
+
+    /// Keeps `reason` unless the request was already answered; false then.
+    fileprivate func explain(_ reason: String) -> Bool {
+        lock.withLock {
+            guard result == nil else { return false }
+            failure = reason
+            return true
+        }
+    }
 
     /// The first answer wins; later ones are ignored and return false. An
     /// answer from elsewhere (timeout, host removed, node stopped) also
@@ -126,6 +139,9 @@ final class RequestBroker: ObservableObject, @unchecked Sendable {
     private var seq: UInt64 = 0
     /// Main-thread copy for the UI.
     @Published private(set) var queue: [PendingRequest] = []
+    /// Why the last approved request failed, until the user has seen it. Main
+    /// thread.
+    @Published var notice: String?
 
     init(keys: KeyStore, history: RequestHistory, window: PairingWindow, notifier: Notifier) {
         self.keys = keys
@@ -199,8 +215,16 @@ final class RequestBroker: ObservableObject, @unchecked Sendable {
     private func record(_ p: PendingRequest, _ outcome: Outcome) {
         history.record(HistoryEntry(
             at: Date(), hostName: p.hostName, peerId: p.peerId, action: p.action,
-            keyLabel: p.keyLabel ?? "", description: p.description, outcome: outcome
+            keyLabel: p.keyLabel ?? "", description: p.description, outcome: outcome,
+            reason: outcome == .approved ? nil : p.reason
         ))
+    }
+
+    /// Tells the user why approving `p` failed, on screen and in the history;
+    /// the host is not told. Call before answering `p`.
+    func explain(_ p: PendingRequest, _ reason: String?) {
+        guard let reason, p.explain(reason) else { return }
+        DispatchQueue.main.async { self.notice = reason }
     }
 
     /// Denies every queued or in-flight request from `peerId`, e.g. after the host was removed.

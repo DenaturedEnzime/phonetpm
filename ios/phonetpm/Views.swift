@@ -24,9 +24,9 @@ struct ContentView: View {
 // MARK: - Approval window
 
 /// Shows the approval screen in a window of its own above the app's, while
-/// requests are queued. A sheet or full-screen cover would not appear while
-/// another sheet (say, New key) is up, and the request would time out unseen.
-/// Main thread only.
+/// requests are queued or the last one's failure is unread. A sheet or
+/// full-screen cover would not appear while another sheet (say, New key) is
+/// up, and the request would time out unseen. Main thread only.
 final class ApprovalWindow: ObservableObject {
     private let app: AppModel
     private var window: UIWindow?
@@ -36,15 +36,15 @@ final class ApprovalWindow: ObservableObject {
 
     init(app: AppModel) {
         self.app = app
-        queued = app.broker.$queue
+        queued = app.broker.$queue.combineLatest(app.broker.$notice)
             .receive(on: DispatchQueue.main)
-            .sink { [weak self] queue in self?.show(!queue.isEmpty) }
+            .sink { [weak self] queue, notice in self?.show(!queue.isEmpty || notice != nil) }
     }
 
     /// Called when the app becomes active: a request may have come in
     /// before there was a scene to show it in.
     func refresh() {
-        show(!app.broker.queue.isEmpty)
+        show(!app.broker.queue.isEmpty || app.broker.notice != nil)
     }
 
     func setPhase(_ phase: ScenePhase) {
@@ -73,7 +73,8 @@ final class ApprovalWindow: ObservableObject {
     }
 }
 
-/// The queue head, or a blank cover while the app is in the background.
+/// Why the last request failed, then the queue head, or a blank cover while
+/// the app is in the background.
 private struct ApprovalHost: View {
     let app: AppModel
     @ObservedObject var approvals: ApprovalWindow
@@ -84,6 +85,16 @@ private struct ApprovalHost: View {
             Color(.systemBackground).ignoresSafeArea()
             if approvals.covered {
                 Image(systemName: "lock.shield").font(.largeTitle).foregroundStyle(.secondary)
+            } else if let notice = broker.notice {
+                VStack(spacing: 16) {
+                    Text("Not approved").font(.title2)
+                    Text(notice)
+                    Button("OK") { broker.notice = nil }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.large)
+                }
+                .padding(24)
+                .multilineTextAlignment(.center)
             } else if let head = broker.queue.first {
                 // A new head gets a fresh view (and a fresh `working` flag).
                 ApprovalView(app: app, pending: head).id(head.id)
@@ -410,6 +421,7 @@ struct HistoryView: View {
                         if let d = e.description {
                             Text("Description from host: \(sanitizeText(d, maxChars: maxDescriptionChars))")
                         }
+                        if let r = e.reason { Text(r) }
                         Text(e.at.formatted(date: .abbreviated, time: .standard)).font(.caption)
                     }
                 }

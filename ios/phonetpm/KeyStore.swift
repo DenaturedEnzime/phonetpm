@@ -151,21 +151,44 @@ final class KeyStore: ObservableObject, @unchecked Sendable {
         return ctx
     }
 
-    /// Face ID / Touch ID for one use of a key; false (Denied) on cancel,
-    /// failure or lockout. `sign`/`ecdh` then use `ctx` without asking again.
+    /// Face ID / Touch ID for one use of a key; throws on cancel, failure or
+    /// lockout. `sign`/`ecdh` then use `ctx` without asking again.
     /// Blocks while the prompt is up; never call on the main thread.
-    static func authorize(_ ctx: LAContext, kind: KeyMeta.Kind, reason: String) -> Bool {
-        guard let access = try? accessControl() else { return false }
+    static func authorize(_ ctx: LAContext, kind: KeyMeta.Kind, reason: String) throws {
+        let access = try accessControl()
         let done = DispatchSemaphore(value: 0)
-        var ok = false
+        var failure: Error?
         ctx.evaluateAccessControl(
             access, operation: kind == .ssh ? .useKeySign : .useKeyKeyExchange, localizedReason: reason
-        ) { success, _ in
-            ok = success
+        ) { success, error in
+            if !success { failure = error ?? LAError(.authenticationFailed) }
             done.signal()
         }
         done.wait()
-        return ok
+        if let failure { throw failure }
+    }
+
+    /// Why a Face ID / Touch ID prompt failed, for the user; nil if there is
+    /// nothing to explain: the user cancelled it, or the request was answered
+    /// elsewhere (see `PendingRequest.complete`).
+    static func explain(_ error: Error) -> String? {
+        guard let error = error as? LAError else { return "\(error)" }
+        switch error.code {
+        case .userCancel, .appCancel, .invalidContext:
+            return nil
+        case .authenticationFailed:
+            return "Face ID or Touch ID did not recognise you."
+        case .biometryLockout:
+            return "Face ID or Touch ID is locked after too many failed attempts. Lock the phone and unlock it with the passcode first."
+        case .biometryNotAvailable:
+            return "Face ID or Touch ID is not available. Check in Settings that phonetpm may use it."
+        case .biometryNotEnrolled, .passcodeNotSet:
+            return "Face ID or Touch ID is not set up on this phone."
+        case .systemCancel:
+            return "iOS closed the Face ID or Touch ID prompt, for example because the phone was locked."
+        default:
+            return "\(error.localizedDescription) (\(error.errorCode))"
+        }
     }
 
     /// ECDSA over SHA-256 of `data`, ASN.1 DER. Never call on the main thread.

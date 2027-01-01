@@ -197,6 +197,8 @@ struct HistoryEntry: Codable, Identifiable, Equatable {
     let keyLabel: String
     let description: String?
     let outcome: Outcome
+    /// Why Face ID / Touch ID or the key failed, if it did.
+    let reason: String?
 }
 
 /// Decided pairing, signing and decryption requests, newest first, capped at
