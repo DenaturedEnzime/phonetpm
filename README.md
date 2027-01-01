@@ -276,8 +276,9 @@ they need `sandbox = relaxed` (or off) in `nix.conf`.
 ### TestFlight
 
 `.github/workflows/testflight.yml` builds, signs and uploads the app for your
-own App Store Connect team. It only runs when started by hand on `main`, and
-needs:
+own App Store Connect team. It only runs when started by hand on the branch
+`ios`, which has to be the repository's default branch: GitHub does not offer
+the workflow otherwise. It needs:
 
 - an app record in App Store Connect for your app id, and an internal testing
   group;
@@ -291,7 +292,7 @@ needs:
 Create the environment first: GitHub makes a missing one without any protection
 when a workflow asks for it. Whoever has these secrets can put another app in
 place of this one, so let the environment require your approval and allow only
-`main`, turn off its administrator bypass, and keep the secrets nowhere else.
+`ios`, turn off its administrator bypass, and keep the secrets nowhere else.
 
 Make the signing key in bash or zsh, with the GitHub CLI signed in and `REPO`
 set to your `OWNER/REPO`. The key goes straight to GitHub and is never in a
