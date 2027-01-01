@@ -6,6 +6,9 @@ import LocalAuthentication
 final class AppModel: @unchecked Sendable {
     static let shared = AppModel()
 
+    /// Set if a fresh install could not be prepared; the app then does nothing
+    /// else, as it might trust old hosts or lose new keys at the next launch.
+    let setupError: String?
     let identity: Identity?
     let identityError: String?
     let keys: KeyStore
@@ -24,11 +27,14 @@ final class AppModel: @unchecked Sendable {
 
     private init() {
         // Before anything reads the Keychain.
-        Self.forgetPreviousInstall()
+        let setup = Result { try Self.forgetPreviousInstall() }
         keys = KeyStore()
         hosts = PairedHosts()
         push = PushSettings()
+        if case let .failure(error) = setup { setupError = "\(error)" } else { setupError = nil }
         do {
+            // Without an identity the node does not start.
+            try setup.get()
             identity = try Identity()
             identityError = nil
         } catch {
@@ -45,17 +51,19 @@ final class AppModel: @unchecked Sendable {
     /// Not UserDefaults: iOS may prewarm the app after a reboot, before the
     /// first unlock, when UserDefaults reads as empty and every key would be
     /// lost. Whether a file exists can be told even then.
-    private static func forgetPreviousInstall() {
+    /// The marker is only written once everything is wiped, so a failure here
+    /// is tried again at the next launch.
+    private static func forgetPreviousInstall() throws {
         let files = FileManager.default
-        guard let dir = try? files.url(
+        let dir = try files.url(
             for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true
-        ) else { return }
-        let marker = dir.appendingPathComponent("installed").path
-        guard !files.fileExists(atPath: marker) else { return }
+        )
+        let marker = dir.appendingPathComponent("installed")
+        guard !files.fileExists(atPath: marker.path) else { return }
         for account in [Identity.account, PairedHosts.account, KeyStore.account, PushSettings.account] {
-            try? Keychain.delete(account)
+            try Keychain.delete(account)
         }
-        files.createFile(atPath: marker, contents: nil, attributes: [.protectionKey: FileProtectionType.none])
+        try Data().write(to: marker, options: .noFileProtection)
     }
 
     /// Approves a pairing after the device owner authenticates (Face ID,

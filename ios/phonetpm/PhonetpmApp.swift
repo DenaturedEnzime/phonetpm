@@ -7,17 +7,22 @@ struct PhonetpmApp: App {
 
     var body: some Scene {
         WindowGroup {
-            ContentView(app: app)
-                // phonetpm://wake from the ntfy notification: the host keeps
-                // retrying the connection while the node starts.
-                .onOpenURL { _ in app.node.start() }
-                .onAppear {
-                    app.notifier.authorize()
-                    // On a cold launch the first scene phase change may come
-                    // before this view exists.
-                    app.node.start()
-                    app.approvals.refresh()
-                }
+            if let error = app.setupError {
+                Text("phonetpm could not set itself up and will not start: \(error)\n\nFree some storage if the phone is full, then close phonetpm in the app switcher and open it again.")
+                    .padding(24)
+            } else {
+                ContentView(app: app)
+                    // phonetpm://wake from the ntfy notification: the host
+                    // keeps retrying the connection while the node starts.
+                    .onOpenURL { _ in app.node.start() }
+                    .onAppear {
+                        app.notifier.authorize()
+                        // On a cold launch the first scene phase change may
+                        // come before this view exists.
+                        app.node.start()
+                        app.approvals.refresh()
+                    }
+            }
         }
         .onChange(of: scenePhase) { phase in
             app.approvals.setPhase(phase)
