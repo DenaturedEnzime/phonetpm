@@ -13,13 +13,16 @@ use std::time::Duration;
 use iroh::EndpointId;
 use parking_lot::Mutex;
 use phonetpm_proto as proto;
-use tokio::sync::{oneshot, Semaphore};
-use tokio::task::JoinError;
+use tokio::sync::{mpsc, oneshot, Semaphore};
 
-use crate::{Handler, Response};
+use crate::{Handler, RequestEvent, Response};
 
 /// Concurrent handler calls, each occupying a blocking-pool thread.
 const MAX_HANDLER_CALLS: usize = 8;
+/// How often to offer the handler an event for a request it does not know yet.
+const EVENT_RETRY: Duration = Duration::from_millis(50);
+/// How long `Calls::stop` waits for the handler calls to return.
+const STOP_TIMEOUT: Duration = Duration::from_secs(2);
 /// How long a request can be taken over after its connection was lost. Hosts
 /// take about 10 s to notice a dead one, then dial again every 5 to 10 s.
 pub(crate) const RESUME_TIMEOUT: Duration = Duration::from_secs(30);
@@ -35,6 +38,8 @@ pub(crate) fn needs_user(req: &proto::Request) -> bool {
     !matches!(req, proto::Request::ListKeys | proto::Request::PushEndpoint)
 }
 
+type Error = Box<dyn std::error::Error + Send + Sync>;
+
 /// A request the handler is working on.
 struct Call {
     id: u64,
@@ -45,11 +50,13 @@ struct Call {
     stream: u64,
     /// `None` once that stream was lost.
     answer: Option<oneshot::Sender<Response>>,
+    events: mpsc::UnboundedSender<RequestEvent>,
+    /// How often it was taken over without the handler knowing yet.
+    unseen: u32,
 }
 
 /// A stream waiting for the answer to a call.
 pub(crate) struct Ticket {
-    call: u64,
     stream: u64,
     /// Fails if the request ends without an answer, or came again elsewhere.
     pub(crate) answer: oneshot::Receiver<Response>,
@@ -82,10 +89,10 @@ impl Calls {
     }
 
     /// Answers a request the user does not get to see.
-    pub(crate) async fn answer_now(&self, peer: EndpointId, request: proto::Request) -> Result<Response, JoinError> {
-        let _permit = self.permits.acquire().await;
+    pub(crate) async fn answer_now(&self, peer: EndpointId, request: proto::Request) -> Result<Response, Error> {
+        let _permit = self.permits.acquire().await?;
         let handler = self.handler.clone();
-        tokio::task::spawn_blocking(move || handler.handle(next_id(), peer.to_string(), request.into())).await
+        Ok(tokio::task::spawn_blocking(move || handler.handle(next_id(), peer.to_string(), request.into())).await?)
     }
 
     /// Hands the request to the handler, or takes over the open call it was
@@ -100,60 +107,142 @@ impl Calls {
         let resent = open.iter_mut().find(|c| {
             c.peer == peer && c.conn != conn && c.request == request && !matches!(request, proto::Request::Pair { .. })
         });
-        let call = match resent {
+        match resent {
             Some(c) => {
                 (c.conn, c.stream, c.answer) = (conn, stream, Some(tx));
-                c.id
+                c.unseen += 1;
+                let _ = c.events.send(RequestEvent::Resumed);
             }
             None => {
                 let id = next_id();
-                open.push(Call { id, peer, request: request.clone(), conn, stream, answer: Some(tx) });
-                tokio::spawn(self.clone().run(id, peer, request));
-                id
+                let (events, changes) = mpsc::unbounded_channel();
+                open.push(Call { id, peer, request: request.clone(), conn, stream, answer: Some(tx), events, unseen: 0 });
+                tokio::spawn(self.clone().run(id, peer, request, changes));
             }
-        };
-        Ticket { call, stream, answer }
+        }
+        Ticket { stream, answer }
     }
 
-    async fn run(self: Arc<Self>, id: u64, peer: EndpointId, request: proto::Request) {
+    async fn run(
+        self: Arc<Self>,
+        mut id: u64,
+        peer: EndpointId,
+        request: proto::Request,
+        mut changes: mpsc::UnboundedReceiver<RequestEvent>,
+    ) {
         // Held until the blocking handler call returns.
-        let _permit = self.permits.acquire().await;
-        if !self.open.lock().iter().any(|c| c.id == id) {
-            // Given up before its turn came.
+        let Ok(_permit) = self.permits.acquire().await else {
+            self.open.lock().retain(|c| c.id != id);
+            return;
+        };
+        loop {
+            if !self.open.lock().iter().any(|c| c.id == id) {
+                // Over before its turn came.
+                return;
+            }
+            let (handler, request) = (self.handler.clone(), request.clone());
+            let call = tokio::task::spawn_blocking(move || handler.handle(id, peer.to_string(), request.into()));
+            let report = async {
+                while let Some(event) = changes.recv().await {
+                    self.report(id, event).await;
+                }
+                std::future::pending().await
+            };
+            let answer = tokio::select! {
+                answer = call => answer,
+                never = report => never,
+            };
+            let mut open = self.open.lock();
+            let Some(at) = open.iter().position(|c| c.id == id) else { return };
+            // Approved before the handler knew that the host had asked again.
+            // That may be for another command, so the user is asked again too.
+            if open[at].unseen > 0 && !matches!(answer, Ok(Response::Denied)) {
+                id = next_id();
+                (open[at].id, open[at].unseen) = (id, 0);
+                // The new call starts from how things are now.
+                while changes.try_recv().is_ok() {}
+                if open[at].answer.is_none() {
+                    let _ = open[at].events.send(RequestEvent::Disconnected);
+                }
+                continue;
+            }
+            let stream = open.swap_remove(at).answer;
+            if let (Ok(answer), Some(stream)) = (answer, stream) {
+                // Nobody to tell if the stream ended just now.
+                let _ = stream.send(answer);
+            }
             return;
         }
-        let handler = self.handler.clone();
-        let answer = tokio::task::spawn_blocking(move || handler.handle(id, peer.to_string(), request.into())).await;
-        let stream = self.take(|c| c.id == id).and_then(|call| call.answer);
-        if let (Ok(answer), Some(stream)) = (answer, stream) {
-            // Nobody to tell if the stream ended just now.
-            let _ = stream.send(answer);
+    }
+
+    async fn report(&self, id: u64, event: RequestEvent) {
+        loop {
+            let handler = self.handler.clone();
+            let known = tokio::task::spawn_blocking(move || handler.request_changed(id, event)).await;
+            if known.unwrap_or(true) {
+                if event == RequestEvent::Resumed {
+                    if let Some(call) = self.open.lock().iter_mut().find(|c| c.id == id) {
+                        call.unseen -= 1;
+                    }
+                }
+                return;
+            }
+            tokio::time::sleep(EVENT_RETRY).await;
         }
     }
 
     /// The stream of `ticket` ended before the answer. Does nothing if the
     /// request came again on another one.
     pub(crate) fn leave(self: &Arc<Self>, ticket: &Ticket, left: Left) {
-        let (call, stream) = (ticket.call, ticket.stream);
+        let stream = ticket.stream;
         let mut open = self.open.lock();
-        let Some(at) = open.iter().position(|c| c.id == call && c.stream == stream) else { return };
-        let resumable = matches!(left, Left::Lost) && !matches!(open[at].request, proto::Request::Pair { .. });
-        if !resumable {
-            open.swap_remove(at);
-            return;
+        let Some(at) = open.iter().position(|c| c.stream == stream) else { return };
+        match left {
+            Left::Cancelled => end(open.swap_remove(at), RequestEvent::Cancelled),
+            Left::Lost if matches!(open[at].request, proto::Request::Pair { .. }) => {
+                end(open.swap_remove(at), RequestEvent::HostLost)
+            }
+            Left::Lost => {
+                open[at].answer = None;
+                let _ = open[at].events.send(RequestEvent::Disconnected);
+                let calls = self.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(calls.resume_timeout).await;
+                    let mut open = calls.open.lock();
+                    if let Some(at) = open.iter().position(|c| c.stream == stream) {
+                        end(open.swap_remove(at), RequestEvent::HostLost);
+                    }
+                });
+            }
         }
-        open[at].answer = None;
-        drop(open);
-        let calls = self.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(calls.resume_timeout).await;
-            calls.take(|c| c.id == call && c.stream == stream);
-        });
     }
 
-    fn take(&self, which: impl Fn(&Call) -> bool) -> Option<Call> {
-        let mut open = self.open.lock();
-        let at = open.iter().position(which)?;
-        Some(open.swap_remove(at))
+    /// Ends every request without an answer, refuses new ones and waits for
+    /// the handler to return from those it is working on.
+    pub(crate) async fn stop(&self) {
+        let all_returned = async {
+            loop {
+                for call in std::mem::take(&mut *self.open.lock()) {
+                    end(call, RequestEvent::Stopped);
+                }
+                // Again if a request slipped in just before.
+                let all = self.permits.acquire_many(MAX_HANDLER_CALLS as u32);
+                if let Ok(all) = tokio::time::timeout(EVENT_RETRY, all).await {
+                    return all;
+                }
+            }
+        };
+        // Held until the semaphore is closed, so that nothing starts in between.
+        let all = tokio::time::timeout(STOP_TIMEOUT, all_returned).await;
+        if all.is_err() {
+            tracing::warn!("requests still running after the node stopped");
+        }
+        self.permits.close();
     }
+}
+
+/// Tells the handler that `call` is over. Its stream, if any, ends without an
+/// answer.
+fn end(call: Call, event: RequestEvent) {
+    let _ = call.events.send(event);
 }

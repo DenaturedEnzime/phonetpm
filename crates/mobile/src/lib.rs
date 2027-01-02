@@ -167,8 +167,9 @@ pub trait Handler: Send + Sync {
     fn handle(&self, request_id: u64, peer_id: String, request: Request) -> Response;
     /// Called in order for each request that needs the user. After `Cancelled`,
     /// `HostLost` or `Stopped` it cannot be answered any more and must leave the
-    /// screen. Returns false if `handle` has not got far enough to know
-    /// `request_id`; the event then comes again.
+    /// screen. Returns false if `handle` does not know `request_id` yet, or has
+    /// its answer already; the event then comes again. An approval given before
+    /// `Resumed` was accepted does not count, and `handle` is called once more.
     fn request_changed(&self, request_id: u64, event: RequestEvent) -> bool;
     /// Whether connections from `peer_id` should be served at all: true iff
     /// the peer is paired or the pairing window is open. Called once per
@@ -215,6 +216,7 @@ fn parse_secret(bytes: &[u8]) -> Result<SecretKey, NodeError> {
 pub struct Node {
     rt: tokio::runtime::Runtime,
     ep: Endpoint,
+    calls: Arc<Calls>,
 }
 
 #[uniffi::export]
@@ -246,9 +248,9 @@ impl Node {
             )
             .map_err(|e| NodeError::Bind(e.to_string()))?;
         let calls = Calls::new(Arc::from(handler), RESUME_TIMEOUT);
-        rt.spawn(accept_loop(ep.clone(), calls));
+        rt.spawn(accept_loop(ep.clone(), calls.clone()));
         tracing::info!(id = %ep.id(), "phonetpm node started");
-        Ok(Arc::new(Node { rt, ep }))
+        Ok(Arc::new(Node { rt, ep, calls }))
     }
 
     pub fn endpoint_id(&self) -> String {
@@ -260,10 +262,14 @@ impl Node {
         self.rt.block_on(self.ep.network_change());
     }
 
-    /// Close the endpoint. The object is unusable afterwards.
+    /// Close the endpoint, then end the requests still waiting for the user.
+    /// In this order the hosts see a lost connection, which they may ask again
+    /// after, and not an answer. The object is unusable afterwards.
     pub fn stop(&self) {
-        let ep = self.ep.clone();
-        self.rt.block_on(async move { ep.close().await });
+        self.rt.block_on(async {
+            self.ep.close().await;
+            self.calls.stop().await;
+        });
     }
 }
 
@@ -579,6 +585,7 @@ mod tests {
 
     struct TestPhone {
         ep: Endpoint,
+        calls: Arc<Calls>,
         handler: Arc<TestHandler>,
         approve: std::sync::mpsc::Sender<()>,
     }
@@ -599,8 +606,8 @@ mod tests {
                 unready: Default::default(),
             });
             let calls = Calls::new(Arc::new(handler.clone()), resume_timeout);
-            tokio::spawn(accept_loop(ep.clone(), calls));
-            TestPhone { ep, handler, approve }
+            tokio::spawn(accept_loop(ep.clone(), calls.clone()));
+            TestPhone { ep, calls, handler, approve }
         }
 
         /// Waits for the next event, and checks that it is the only one.
@@ -785,5 +792,36 @@ mod tests {
         phone.expect_calls(1).await;
         first.close(0u32.into(), b"");
         phone.expect_event(RequestEvent::HostLost).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stop_ends_every_request() {
+        let (phone, host) = (TestPhone::start().await, endpoint().await);
+        let conn = phone.connect(&host).await;
+        let unanswered = ask(&conn, &sign("login")).await;
+        phone.expect_calls(1).await;
+        phone.calls.stop().await;
+        phone.expect_event(RequestEvent::Stopped).await;
+        // No answer, not even a refusal: that would be final for the host.
+        assert_eq!(answer(unanswered).await, None);
+        let _late = ask(&conn, &sign("another")).await;
+        phone.expect_calls(1).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn approval_from_before_the_host_returned_does_not_count() {
+        let (phone, host) = (TestPhone::start().await, endpoint().await);
+        let first = phone.connect(&host).await;
+        let _lost = ask(&first, &ecdh()).await;
+        phone.expect_calls(1).await;
+        // Busy with the answer.
+        phone.handler.unready.store(i32::MAX, SeqCst);
+        let second = phone.connect(&host).await;
+        let again = ask(&second, &ecdh()).await;
+        phone.expect_calls(1).await;
+        phone.approve.send(()).unwrap();
+        phone.expect_calls(2).await;
+        phone.approve.send(()).unwrap();
+        assert_eq!(answer(again).await, Some(2));
     }
 }
