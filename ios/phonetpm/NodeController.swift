@@ -146,6 +146,7 @@ final class NodeController: ObservableObject {
     private var wantRunning = false
     private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
     private var stopTimer: Timer?
+    private var backgroundSince: Double?
     private let monitor = NWPathMonitor()
     private let monitorQueue = DispatchQueue(label: "dev.phonetpm.path")
 
@@ -163,6 +164,12 @@ final class NodeController: ObservableObject {
 
     func start() {
         cancelStop()
+        // Still up after that long: iOS suspended the app with it, which kills
+        // its sockets. iroh does not watch for that on iOS, so start over.
+        if let since = backgroundSince, node != nil, monotonicSeconds() - since > Self.grace + 10 {
+            stopNow()
+        }
+        backgroundSince = nil
         wantRunning = true
         guard node == nil, state != .starting else { return }
         guard let identity = app.identity else {
@@ -205,6 +212,9 @@ final class NodeController: ObservableObject {
                 }
             }
         }
+        backgroundSince = monotonicSeconds()
+        // No background time at all: close while there still is a moment.
+        guard backgroundTask != .invalid else { return stopNow() }
         scheduleStop(after: Self.grace)
     }
 
