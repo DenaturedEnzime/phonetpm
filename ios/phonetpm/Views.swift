@@ -18,6 +18,39 @@ struct ContentView: View {
             HistoryView(history: app.history)
                 .tabItem { Label("History", systemImage: "clock") }
         }
+        .safeAreaInset(edge: .top) { WaitNoticeView(notice: app.waitNotice, node: app.node) }
+    }
+}
+
+/// See `WaitNotice`.
+private struct WaitNoticeView: View {
+    @ObservedObject var notice: WaitNotice
+    @ObservedObject var node: NodeController
+
+    var body: some View {
+        // The Home tab says why the node does not run.
+        if case .failed = node.state {
+            EmptyView()
+        } else {
+            switch notice.phase {
+            case .hidden:
+                EmptyView()
+            case .looking:
+                HStack {
+                    ProgressView()
+                    Text("Looking for a waiting request…")
+                }
+                .font(.footnote)
+                .padding(8)
+            case .nothing:
+                HStack {
+                    Text("No request is waiting. If you came from a notification, it has expired. Start the login or decryption again.")
+                    Button("OK") { notice.end() }
+                }
+                .font(.footnote)
+                .padding(8)
+            }
+        }
     }
 }
 
@@ -54,6 +87,7 @@ final class ApprovalWindow: ObservableObject {
     }
 
     private func show(_ visible: Bool) {
+        if visible { app.waitNotice.end() }
         if visible, window == nil {
             guard let scene = UIApplication.shared.connectedScenes
                 .compactMap({ $0 as? UIWindowScene })

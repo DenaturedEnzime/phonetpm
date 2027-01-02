@@ -18,6 +18,7 @@ final class AppModel: @unchecked Sendable {
     let push: PushSettings
     let notifier = Notifier()
     let activity = Activity()
+    let waitNotice = WaitNotice()
     /// Biometric prompts this app has up; the privacy cover stays off for them.
     let authenticating = Activity()
     let broker: RequestBroker

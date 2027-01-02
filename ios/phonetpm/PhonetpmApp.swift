@@ -4,6 +4,8 @@ import SwiftUI
 struct PhonetpmApp: App {
     @Environment(\.scenePhase) private var scenePhase
     private let app = AppModel.shared
+    /// The app was not just covered by, say, Control Center.
+    @State private var opened = true
 
     var body: some Scene {
         WindowGroup {
@@ -14,7 +16,11 @@ struct PhonetpmApp: App {
                 ContentView(app: app)
                     // phonetpm://wake from the ntfy notification: the host
                     // keeps retrying the connection while the node starts.
-                    .onOpenURL { _ in app.node.start() }
+                    .onOpenURL { _ in
+                        app.node.start()
+                        app.waitNotice.begin()
+                        app.approvals.refresh()
+                    }
                     .onAppear {
                         app.notifier.authorize()
                         // On a cold launch the first scene phase change may
@@ -31,8 +37,12 @@ struct PhonetpmApp: App {
                 app.notifier.isForeground = true
                 app.notifier.clear()
                 app.node.start()
+                if opened { app.waitNotice.begin() }
+                opened = false
                 app.approvals.refresh()
             case .background:
+                opened = true
+                app.waitNotice.end()
                 app.notifier.isForeground = false
                 app.node.enterBackground()
             default:

@@ -59,6 +59,35 @@ final class Activity: @unchecked Sendable {
     }
 }
 
+/// Tells the user, after opening the app, whether a host is still waiting. A
+/// notification does not say, and may be long out of date. Main thread only.
+final class WaitNotice: ObservableObject {
+    enum Phase {
+        case hidden, looking, nothing
+    }
+
+    /// Hosts dial every 5 to 10 s while they wait.
+    private static let duration: Double = 12
+
+    @Published private(set) var phase: Phase = .hidden
+    private var timer: Timer?
+
+    func begin() {
+        end()
+        phase = .looking
+        timer = Timer.scheduledTimer(withTimeInterval: Self.duration, repeats: false) { [weak self] _ in
+            self?.phase = .nothing
+        }
+    }
+
+    /// A request is on screen, or the user has read the notice.
+    func end() {
+        timer?.invalidate()
+        timer = nil
+        phase = .hidden
+    }
+}
+
 /// Invoked by the Rust node on a worker thread. Enforces pairing and key
 /// existence here; anything needing the user goes through `RequestBroker`.
 final class NodeHandler: Handler, @unchecked Sendable {
