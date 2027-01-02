@@ -408,8 +408,9 @@ Android:
 iPhone:
 
 - Every operation authenticates a fresh `LAContext` that is used only for that
-  request, so one Face ID check never covers a second request. If it fails, the
-  app says why; the host only learns that the request was denied.
+  attempt, so one Face ID check never covers a second request. If it fails or is
+  cancelled, the request stays on screen and the host is told nothing; only the
+  Deny button denies.
 - The iroh identity, paired hosts and key metadata are in the Keychain, for
   this device only, and the request history is excluded from backups. The
   approval screen is hidden in the app switcher. A reinstall after deleting

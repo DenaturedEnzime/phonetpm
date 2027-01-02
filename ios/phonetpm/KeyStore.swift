@@ -147,7 +147,8 @@ final class KeyStore: ObservableObject, @unchecked Sendable {
     static func context() -> LAContext {
         let ctx = LAContext()
         ctx.touchIDAuthenticationAllowableReuseDuration = 0
-        ctx.localizedCancelTitle = "Deny"
+        // Only the approval screen's own button denies.
+        ctx.localizedCancelTitle = "Cancel"
         return ctx
     }
 

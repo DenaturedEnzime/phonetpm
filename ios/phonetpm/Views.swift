@@ -122,7 +122,7 @@ private struct ApprovalHost: View {
             } else if let notice = broker.notice {
                 VStack(spacing: 16) {
                     Text("Not approved").font(.title2)
-                    Text(notice)
+                    Text(notice.text)
                     Button("OK") { broker.notice = nil }
                         .buttonStyle(.borderedProminent)
                         .controlSize(.large)
@@ -499,6 +499,9 @@ struct ApprovalView: View {
                 Text("The connection to the host was lost. Waiting for it to ask again…")
                     .foregroundStyle(.secondary)
             }
+            if let problem = pending.problem {
+                Text(problem).foregroundStyle(.red)
+            }
             if working {
                 ProgressView()
             } else {
@@ -517,9 +520,11 @@ struct ApprovalView: View {
         .padding(24)
         .multilineTextAlignment(.center)
         // Runs again for a new request and whenever the app comes back to the
-        // foreground, since the view is rebuilt after the privacy cover.
-        .task {
-            try? await Task.sleep(for: .seconds(1))
+        // foreground, since the view is rebuilt after the privacy cover. Also
+        // after Face ID, so that a tap meant for its prompt does nothing.
+        .task(id: working) {
+            armed = false
+            guard !working, (try? await Task.sleep(for: .seconds(1))) != nil else { return }
             armed = true
         }
     }
@@ -555,7 +560,9 @@ struct ApprovalView: View {
     }
 
     private func approve() {
+        guard !working else { return }
         working = true
+        pending.problem = nil
         if pending.isPair {
             Task { @MainActor in
                 await app.approvePair(pending)
