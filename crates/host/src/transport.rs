@@ -1,12 +1,13 @@
 //! iroh transport to the phone: one bi-stream per request, lazily connected,
-//! connection reused and re-established once on failure. A phone that sleeps
-//! between requests is woken via its push endpoint before connecting.
+//! connection reused. A phone that sleeps between requests is woken via its
+//! push endpoint before connecting. If the connection dies before the answer,
+//! the request is sent again on a new one until it has one or time runs out.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context, Result};
-use iroh::endpoint::{presets, Connection};
+use iroh::endpoint::{presets, Connection, ConnectionError, QuicTransportConfig};
 use iroh::{Endpoint, EndpointId, SecretKey};
 use tokio::sync::Mutex;
 use tracing::{debug, info, warn};
@@ -14,18 +15,32 @@ use tracing::{debug, info, warn};
 use crate::config;
 use crate::proto::{self, Request, Response};
 
+/// Upper bound on a request, from waking the phone to the answer. sshd gives a
+/// login 120 s by default.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(110);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
-/// How long a phone woken by a push gets to come up.
-const WAKE_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
-/// The same if the user has to tap a notification first.
-const TAP_CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
-const WAKE_RETRY: Duration = Duration::from_secs(1);
+/// One attempt to connect to a phone that is waking up. QUIC repeats its first
+/// packet after 1, 3, 7 and 15 s, so a longer attempt would miss a phone that
+/// comes up in the meantime. Every third one is longer, for slow networks.
+const DIAL_TIMEOUT: Duration = Duration::from_secs(5);
+const LONG_DIAL_TIMEOUT: Duration = Duration::from_secs(10);
+const DIAL_PAUSE: Duration = Duration::from_millis(500);
+/// A phone whose app was killed or suspended goes silent without closing the
+/// connection, which then counts as dead after this long.
+const LINK_TIMEOUT: Duration = Duration::from_secs(10);
+const LINK_KEEP_ALIVE: Duration = Duration::from_secs(3);
 const PUSH_TIMEOUT: Duration = Duration::from_secs(10);
-/// Upper bound on one request round trip, including the user's fingerprint prompt.
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(90);
+/// For requests the phone answers without the user.
+const REFRESH_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub async fn bind(secret_key: SecretKey) -> Result<Endpoint> {
+    let transport = QuicTransportConfig::builder()
+        .max_idle_timeout(Some(LINK_TIMEOUT.try_into()?))
+        .keep_alive_interval(LINK_KEEP_ALIVE)
+        .default_path_keep_alive_interval(LINK_KEEP_ALIVE)
+        .build();
     Endpoint::builder(presets::N0)
+        .transport_config(transport)
         .secret_key(secret_key)
         .bind()
         .await
@@ -78,37 +93,44 @@ impl Phone {
             .context("connecting to phone")
     }
 
-    /// Connects, first waking the phone if it has a push endpoint. A woken
-    /// phone needs a few seconds to start its endpoint, so keep retrying.
-    async fn connect(&self) -> Result<Connection> {
+    /// Connects, first waking the phone with `wake` if it has a push endpoint.
+    /// The phone needs a few seconds to start its endpoint, and the user may
+    /// have to open the app first, so this keeps trying until `until`. One
+    /// without a push endpoint should be listening already, unless it was just
+    /// `lost`.
+    async fn connect(&self, until: Instant, wake: bool, lost: bool) -> Result<Connection> {
         info!(phone = %self.id.fmt_short(), "connecting to phone");
         let Some(push) = &self.push else { return self.connect_once(CONNECT_TIMEOUT).await };
         let conn = match push.endpoint() {
-            None => self.connect_once(CONNECT_TIMEOUT).await?,
-            Some(url) => {
-                let pushed = push.wake(&url).await;
+            None if !lost => self.connect_once(CONNECT_TIMEOUT.min(until - Instant::now())).await?,
+            url => {
+                let pushed = match url {
+                    Some(url) if wake => push.wake(&url).await,
+                    _ => Ok(()),
+                };
                 if let Err(e) = &pushed {
                     warn!("wake push failed ({e:#}); trying to connect anyway");
                 }
-                let timeout = if needs_tap(&url) { TAP_CONNECT_TIMEOUT } else { WAKE_CONNECT_TIMEOUT };
-                let deadline = Instant::now() + timeout;
+                let mut attempt = 1;
                 loop {
-                    let left = deadline.saturating_duration_since(Instant::now());
-                    match self.connect_once(left).await {
+                    let timeout = if attempt % 3 == 0 { LONG_DIAL_TIMEOUT } else { DIAL_TIMEOUT };
+                    let left = until.saturating_duration_since(Instant::now());
+                    match self.connect_once(timeout.min(left)).await {
                         Ok(conn) => break conn,
-                        Err(e) if left > WAKE_RETRY => {
+                        Err(e) if left > timeout => {
                             debug!("phone not up yet: {e:#}");
-                            tokio::time::sleep(WAKE_RETRY).await;
+                            tokio::time::sleep(DIAL_PAUSE).await;
                         }
                         Err(e) => {
                             return Err(match pushed {
-                                Ok(()) => e.context("phone did not come up after the wake push"),
+                                Ok(()) => e.context("phone did not come up"),
                                 Err(p) => e.context(format!(
                                     "wake push failed: {p:#}; phone did not come up"
                                 )),
                             })
                         }
                     }
+                    attempt += 1;
                 }
             }
         };
@@ -117,8 +139,8 @@ impl Phone {
         Ok(conn)
     }
 
-    /// Sends one request; on transport failure drops the cached connection and
-    /// retries exactly once on a fresh one.
+    /// Sends one request and waits for the answer. Dropping the future takes
+    /// the request back from the phone.
     pub async fn request(&self, req: &Request) -> Result<Response> {
         self.touch();
         let resp = self.request_inner(req).await;
@@ -128,29 +150,48 @@ impl Phone {
 
     async fn request_inner(&self, req: &Request) -> Result<Response> {
         let frame = proto::encode(req)?;
-        let mut guard = self.conn.lock().await;
-        let mut fresh = false;
-        if guard.as_ref().map_or(true, |c| c.close_reason().is_some()) {
-            *guard = Some(self.connect().await?);
-            fresh = true;
-        }
-        let conn = guard.as_ref().expect("connection set above");
-        match roundtrip(conn, &frame).await {
-            Ok(resp) => Ok(resp),
-            Err(e) if fresh => {
-                *guard = None;
-                Err(e)
+        let until = Instant::now() + REQUEST_TIMEOUT;
+        // One request at a time, so that one connection is enough.
+        let mut guard = tokio::time::timeout_at(until.into(), self.conn.lock())
+            .await
+            .map_err(|_| anyhow!("timed out waiting for earlier requests"))?;
+        let (mut wake, mut lost) = (true, false);
+        loop {
+            let open = guard.take().filter(|c| c.close_reason().is_none());
+            let conn = match open {
+                Some(conn) => conn,
+                None => {
+                    let conn = self.connect(until, wake, lost).await?;
+                    wake = false;
+                    conn
+                }
+            };
+            let conn = guard.insert(conn);
+            let left = until.saturating_duration_since(Instant::now());
+            let err = match roundtrip(conn, &frame, left).await {
+                Ok(resp) => return Ok(resp),
+                Err(e) => e,
+            };
+            // Ask again only if the connection died: the phone then did
+            // nothing, or did it for an answer that is lost, and in both cases
+            // the user has to approve (again). On a live connection, whatever
+            // went wrong is the phone's last word.
+            let Some(closed) = conn.close_reason() else { return Err(err) };
+            if self.push.is_none() || refused(&closed) || Instant::now() >= until {
+                return Err(err);
             }
-            Err(e) => {
-                warn!("phone request failed ({e:#}); reconnecting");
-                *guard = None;
-                let conn = self.connect().await?;
-                let resp = roundtrip(&conn, &frame).await?;
-                *guard = Some(conn);
-                Ok(resp)
+            warn!("lost the phone ({err:#}); connecting again");
+            lost = true;
+            if !wake {
+                tokio::time::sleep(DIAL_PAUSE).await;
             }
         }
     }
+}
+
+/// Whether the phone closed the connection because it does not know this host.
+fn refused(closed: &ConnectionError) -> bool {
+    matches!(closed, ConnectionError::ApplicationClosed(c) if c.error_code == proto::CLOSE_NOT_ACCEPTED.into())
 }
 
 /// The phone's push endpoint and the HTTP client to wake it.
@@ -218,7 +259,7 @@ impl Push {
     /// predating `PushEndpoint` fail the stream; that just keeps the old value.
     async fn refresh(&self, conn: &Connection) {
         let resp = match proto::encode(&Request::PushEndpoint) {
-            Ok(frame) => roundtrip(conn, &frame).await,
+            Ok(frame) => roundtrip(conn, &frame, REFRESH_TIMEOUT).await,
             Err(e) => Err(e.into()),
         };
         let new = match resp {
@@ -281,8 +322,8 @@ pub fn response_kind(resp: &Response) -> &'static str {
     }
 }
 
-async fn roundtrip(conn: &Connection, frame: &[u8]) -> Result<Response> {
-    tokio::time::timeout(REQUEST_TIMEOUT, async {
+async fn roundtrip(conn: &Connection, frame: &[u8], timeout: Duration) -> Result<Response> {
+    tokio::time::timeout(timeout, async {
         let (mut send, mut recv) = conn.open_bi().await.context("opening stream")?;
         send.write_all(frame).await.context("sending request")?;
         send.finish().context("finishing stream")?;

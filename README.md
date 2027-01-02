@@ -120,11 +120,17 @@ that URL is platform-specific: see [Android](#let-the-phone-sleep-unifiedpush)
 and [iPhone](#wake-up-via-ntfy).
 
 When a request comes in and there is no live connection, the daemon POSTs
-`wake` to that URL and keeps trying to connect for up to 30 s. The push
+`wake` to that URL and keeps trying to connect. The push
 carries no data, and the push server only learns that this host wants to talk
 to the phone. A phone whose push endpoint is a plain ntfy topic marks it with
 `#tap` (never sent to the server). The daemon then sends a notification that
-opens the app when tapped, and waits up to 60 s instead.
+opens the app when tapped.
+
+A request ends after 110 s in all, as sshd gives a login 120 s by default. If
+the connection dies before the answer, for example because the app was closed,
+the daemon sends the same request again until then, without another push. The
+phone treats it as the one it already shows. If an approval was lost that way,
+it has to be given again.
 
 Pairing changed the wire format (`Paired` now carries the push endpoint), so
 the host and the app need to be updated together. The host only stores and
