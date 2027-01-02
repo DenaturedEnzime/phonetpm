@@ -241,6 +241,8 @@ takes an Approve tap, then Face ID or Touch ID. Differences from Android:
 - There is no passcode fallback, and enrolling another face or finger makes
   existing keys unusable.
 - There are no post-quantum age keys. Requests for one are refused.
+- The Requests tab lists the requests that are waiting, then the history. Going
+  back from a request leaves it waiting.
 - iOS suspends apps in the background, so there is no always-on mode: the
   node runs while the app is open and for about 25 s after. Hosts wake it
   through [ntfy](#wake-up-via-ntfy).
@@ -413,7 +415,7 @@ iPhone:
   Deny button denies.
 - The iroh identity, paired hosts and key metadata are in the Keychain, for
   this device only, and the request history is excluded from backups. The
-  approval screen is hidden in the app switcher. A reinstall after deleting
+  Requests tab is hidden in the app switcher. A reinstall after deleting
   the app wipes what the old one left in the Keychain, so it starts fresh and
   has to be paired again.
 

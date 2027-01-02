@@ -180,7 +180,7 @@ enum Outcome: String, Codable {
         switch self {
         case .approved: return "Approved"
         case .denied: return "Denied"
-        case .timedOut: return "Timed out"
+        case .timedOut: return "Expired"
         case .failed: return "Failed"
         }
     }

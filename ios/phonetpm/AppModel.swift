@@ -17,13 +17,13 @@ final class AppModel: @unchecked Sendable {
     let push: PushSettings
     let notifier = Notifier()
     let activity = Activity()
-    let waitNotice = WaitNotice()
+    let search = RequestSearch()
     /// Biometric prompts this app has up; the privacy cover stays off for them.
     let authenticating = Activity()
     let broker: RequestBroker
     /// Created lazily on the main thread (they use UIKit).
     private(set) lazy var node = NodeController(app: self)
-    private(set) lazy var approvals = ApprovalWindow(app: self)
+    private(set) lazy var approvals = Approvals(app: self)
 
     private init() {
         // Before anything reads the Keychain.
@@ -170,7 +170,7 @@ final class AppModel: @unchecked Sendable {
         } catch {
             // Face ID just passed, so most likely the key itself is refused,
             // and trying again would not help.
-            broker.explain(p, "The Secure Enclave refused the key. Keys stop working when Face ID or Touch ID is set up again; then you need a new one. (\((error as NSError).domain) \((error as NSError).code))")
+            p.explain("The Secure Enclave refused the key. Keys stop working when Face ID or Touch ID is set up again; then you need a new one. (\((error as NSError).domain) \((error as NSError).code))")
             // Details stay on the phone; the host only learns that it failed.
             return .error(message: "the Secure Enclave operation failed")
         }

@@ -59,32 +59,21 @@ final class Activity: @unchecked Sendable {
     }
 }
 
-/// Tells the user, after opening the app, whether a host is still waiting. A
-/// notification does not say, and may be long out of date. Main thread only.
-final class WaitNotice: ObservableObject {
-    enum Phase {
-        case hidden, looking, nothing
-    }
+/// Whether the app was opened only just now, so that a waiting host may not
+/// have connected yet. Main thread only.
+final class RequestSearch: ObservableObject {
+    /// An attempt of a waiting host to connect can take 10 s.
+    private static let duration: Double = 15
 
-    /// Hosts dial every 5 to 10 s while they wait.
-    private static let duration: Double = 12
-
-    @Published private(set) var phase: Phase = .hidden
+    @Published private(set) var looking = false
     private var timer: Timer?
 
     func begin() {
-        end()
-        phase = .looking
-        timer = Timer.scheduledTimer(withTimeInterval: Self.duration, repeats: false) { [weak self] _ in
-            self?.phase = .nothing
-        }
-    }
-
-    /// A request is on screen, or the user has read the notice.
-    func end() {
+        looking = true
         timer?.invalidate()
-        timer = nil
-        phase = .hidden
+        timer = Timer.scheduledTimer(withTimeInterval: Self.duration, repeats: false) { [weak self] _ in
+            self?.looking = false
+        }
     }
 }
 
