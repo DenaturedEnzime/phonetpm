@@ -40,11 +40,12 @@ final class PendingRequest: ObservableObject, Identifiable, @unchecked Sendable 
         self.hostName = hostName
         self.request = request
         self.keyLabel = keyLabel
-        deadline = .now() + RequestBroker.timeout
         host = hostLabel(hostName, peerId)
+        var timeout = RequestBroker.timeout
         let raw: String?
         switch request {
         case .pair:
+            timeout = RequestBroker.pairTimeout
             action = "Pairing"
             keyId = nil
             raw = nil
@@ -59,6 +60,7 @@ final class PendingRequest: ObservableObject, Identifiable, @unchecked Sendable 
         case .listKeys, .pushEndpoint, .unwrap:
             return nil
         }
+        deadline = .now() + timeout
         let clean = raw.map { sanitizeText($0, maxChars: maxDescriptionChars) }
         description = (clean?.isEmpty ?? true) ? nil : clean
     }
@@ -170,9 +172,11 @@ final class PendingRequest: ObservableObject, Identifiable, @unchecked Sendable 
 
 /// Bridges the Rust handler threads (which must block until the user decides)
 /// and the approval sheet (which shows `queue` head-first). A request that is
-/// not decided within `timeout` resolves to `.denied`.
+/// not decided in time resolves to `.denied`.
 final class RequestBroker: ObservableObject, @unchecked Sendable {
-    static let timeout: Double = 60
+    static let pairTimeout: Double = 60
+    /// Longer than hosts wait, so that they decide when a request is over.
+    static let timeout: Double = 120
 
     private let keys: KeyStore
     private let history: RequestHistory
