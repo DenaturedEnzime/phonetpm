@@ -72,6 +72,12 @@ impl TestPhone {
 }
 
 impl Asked {
+    /// Waits for the host to take the request back.
+    pub async fn given_up(&mut self) {
+        let stopped = tokio::time::timeout(Duration::from_secs(5), self.send.stopped()).await;
+        assert!(matches!(stopped, Ok(Ok(Some(_)))), "the request is still up: {stopped:?}");
+    }
+
     pub async fn answer(mut self, resp: &Response) {
         self.send.write_all(&proto::encode(resp).unwrap()).await.unwrap();
         self.send.finish().unwrap();

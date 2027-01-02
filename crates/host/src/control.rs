@@ -100,3 +100,43 @@ impl Client {
         Ok(proto::decode(&body)?)
     }
 }
+
+/// Needs sockets, which the macOS build sandbox forbids.
+#[cfg(test)]
+mod with_phone {
+    use super::*;
+    use crate::testphone::TestPhone;
+
+    fn ecdh(key_id: &str) -> Request {
+        Request::Ecdh { key_id: key_id.into(), peer_public_key: vec![1], description: None }
+    }
+
+    #[tokio::test]
+    async fn interrupted_age_takes_its_request_back() {
+        let (mut user, phone) = TestPhone::start().await;
+        let phone = Arc::new(phone);
+        let (mut client, server) = tokio::net::UnixStream::pair().unwrap();
+        tokio::spawn(handle(server, phone.clone()));
+        write_frame(&mut client, &ecdh("k")).await.unwrap();
+        let mut asked = user.next().await;
+        drop(client);
+        asked.given_up().await;
+    }
+
+    #[tokio::test]
+    async fn requests_sent_at_once_are_answered_in_turn() {
+        let (mut user, phone) = TestPhone::start().await;
+        let (mut client, server) = tokio::net::UnixStream::pair().unwrap();
+        tokio::spawn(handle(server, Arc::new(phone)));
+        for id in ["a", "b"] {
+            write_frame(&mut client, &ecdh(id)).await.unwrap();
+        }
+        for (id, secret) in [("a", 1), ("b", 2)] {
+            let asked = user.next().await;
+            assert_eq!(asked.request, ecdh(id));
+            asked.answer(&Response::SharedSecret(vec![secret])).await;
+            let body = read_frame(&mut client).await.unwrap().unwrap();
+            assert_eq!(proto::decode::<Response>(&body).unwrap(), Response::SharedSecret(vec![secret]));
+        }
+    }
+}

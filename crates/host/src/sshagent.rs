@@ -413,4 +413,44 @@ mod tests {
         assert_eq!(parse_sign_request(&payload[..payload.len() - 1]), None);
         assert_eq!(parse_sign_request(&payload[..5]), None);
     }
+
+    /// Needs sockets, which the macOS build sandbox forbids.
+    mod with_phone {
+        use super::*;
+        use crate::testphone::TestPhone;
+
+        pub fn key(id: &str, label: &str) -> KeyInfo {
+            let public = p256::SecretKey::random(&mut rand::rngs::OsRng).public_key();
+            let public_key = public.to_public_key_der().unwrap().into_vec();
+            KeyInfo { id: id.into(), label: label.into(), kind: KeyKind::Ssh, public_key }
+        }
+
+        async fn send_sign_request(client: &mut UnixStream, key: &KeyInfo) {
+            let mut msg = vec![SSH_AGENTC_SIGN_REQUEST];
+            put_string(&mut msg, &key_blob(&spki_to_point(&key.public_key).unwrap()));
+            put_string(&mut msg, b"data");
+            msg.extend_from_slice(&0u32.to_be_bytes());
+            let mut framed = Vec::new();
+            put_string(&mut framed, &msg);
+            client.write_all(&framed).await.unwrap();
+        }
+
+        #[tokio::test]
+        async fn interrupted_ssh_takes_its_request_back() {
+            let (mut user, phone) = TestPhone::start().await;
+            let agent = Arc::new(Agent::new(Arc::new(phone)));
+            let (mut client, server) = UnixStream::pair().unwrap();
+            tokio::spawn({
+                let agent = agent.clone();
+                async move { agent.handle_client(server).await }
+            });
+            let key = key("k", "test");
+            user.keys.lock().unwrap().push(key.clone());
+            send_sign_request(&mut client, &key).await;
+            let mut asked = user.next().await;
+            assert!(matches!(asked.request, Request::Sign { .. }));
+            drop(client);
+            asked.given_up().await;
+        }
+    }
 }
