@@ -542,22 +542,33 @@ mod tests {
     }
 
     /// The phone's side of a request: counts calls, and answers each only
-    /// once the test has approved it.
+    /// once the test has approved it, or the request is over.
     struct TestHandler {
         calls: std::sync::atomic::AtomicU32,
         approvals: Mutex<std::sync::mpsc::Receiver<()>>,
+        approve: std::sync::mpsc::Sender<()>,
+        events: Mutex<Vec<RequestEvent>>,
+        /// How many events to turn down, as if `handle` had only just begun.
+        unready: std::sync::atomic::AtomicI32,
     }
 
     impl Handler for Arc<TestHandler> {
         fn handle(&self, _request_id: u64, _peer_id: String, _request: Request) -> Response {
             let n = self.calls.fetch_add(1, SeqCst) + 1;
-            match self.approvals.lock().recv() {
+            match self.approvals.lock().recv_timeout(Duration::from_secs(10)) {
                 Ok(()) => Response::Signature { der: vec![n as u8] },
                 Err(_) => Response::Denied,
             }
         }
 
-        fn request_changed(&self, _request_id: u64, _event: RequestEvent) -> bool {
+        fn request_changed(&self, _request_id: u64, event: RequestEvent) -> bool {
+            if self.unready.fetch_sub(1, SeqCst) > 0 {
+                return false;
+            }
+            self.events.lock().push(event);
+            if event.is_final() {
+                self.approve.send(()).unwrap();
+            }
             true
         }
 
@@ -574,12 +585,33 @@ mod tests {
 
     impl TestPhone {
         async fn start() -> Self {
+            Self::with_resume_timeout(RESUME_TIMEOUT).await
+        }
+
+        async fn with_resume_timeout(resume_timeout: Duration) -> Self {
             let ep = endpoint().await;
             let (approve, approvals) = std::sync::mpsc::channel();
-            let handler = Arc::new(TestHandler { calls: Default::default(), approvals: Mutex::new(approvals) });
-            let calls = Calls::new(Arc::new(handler.clone()), RESUME_TIMEOUT);
+            let handler = Arc::new(TestHandler {
+                calls: Default::default(),
+                approvals: Mutex::new(approvals),
+                approve: approve.clone(),
+                events: Default::default(),
+                unready: Default::default(),
+            });
+            let calls = Calls::new(Arc::new(handler.clone()), resume_timeout);
             tokio::spawn(accept_loop(ep.clone(), calls));
             TestPhone { ep, handler, approve }
+        }
+
+        /// Waits for the next event, and checks that it is the only one.
+        async fn expect_event(&self, event: RequestEvent) {
+            for _ in 0..100 {
+                if !self.handler.events.lock().is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert_eq!(std::mem::take(&mut *self.handler.events.lock()), [event]);
         }
 
         async fn connect(&self, host: &Endpoint) -> Connection {
@@ -701,5 +733,57 @@ mod tests {
         phone.expect_calls(2).await;
         phone.approve.send(()).unwrap();
         assert_eq!(answer(again).await, Some(2));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cancelled_request_is_taken_back() {
+        let (phone, host) = (TestPhone::start().await, endpoint().await);
+        let first = phone.connect(&host).await;
+        let unwanted = ask(&first, &ecdh()).await;
+        phone.expect_calls(1).await;
+        // Events may come before the app knows the request.
+        phone.handler.unready.store(2, SeqCst);
+        drop(unwanted);
+        phone.expect_event(RequestEvent::Cancelled).await;
+
+        // The same file decrypted again is a new request.
+        let second = phone.connect(&host).await;
+        let _again = ask(&second, &ecdh()).await;
+        phone.expect_calls(2).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn lost_connection_is_reported_until_the_host_returns_or_not() {
+        let phone = TestPhone::with_resume_timeout(Duration::from_millis(1500)).await;
+        let host = endpoint().await;
+        let first = phone.connect(&host).await;
+        let _lost = ask(&first, &sign("login")).await;
+        phone.expect_calls(1).await;
+        first.close(0u32.into(), b"");
+        phone.expect_event(RequestEvent::Disconnected).await;
+
+        let second = phone.connect(&host).await;
+        let _resent = ask(&second, &sign("login")).await;
+        phone.expect_event(RequestEvent::Resumed).await;
+        // The time the first loss left is over, but the host is back.
+        tokio::time::sleep(Duration::from_millis(1600)).await;
+        second.close(0u32.into(), b"");
+        phone.expect_event(RequestEvent::Disconnected).await;
+        phone.expect_event(RequestEvent::HostLost).await;
+
+        // Too late to take it over.
+        let _late = ask(&phone.connect(&host).await, &sign("login")).await;
+        phone.expect_calls(2).await;
+    }
+
+    /// Hosts never send a pairing again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pairing_ends_with_its_connection() {
+        let (phone, host) = (TestPhone::start().await, endpoint().await);
+        let first = phone.connect(&host).await;
+        let _lost = ask(&first, &proto::Request::Pair { host_name: "h".into() }).await;
+        phone.expect_calls(1).await;
+        first.close(0u32.into(), b"");
+        phone.expect_event(RequestEvent::HostLost).await;
     }
 }
