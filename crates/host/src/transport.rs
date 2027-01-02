@@ -107,19 +107,19 @@ impl Phone {
             .context("connecting to phone")
     }
 
-    /// Connects, first waking the phone with `wake` if it has a push endpoint.
+    /// Connects, first waking the phone for `wake` if it has a push endpoint.
     /// The phone needs a few seconds to start its endpoint, and the user may
     /// have to open the app first, so this keeps trying until `until`. One
     /// without a push endpoint should be listening already, unless it was just
     /// `lost`.
-    async fn connect(&self, until: Instant, wake: bool, lost: bool) -> Result<Connection> {
+    async fn connect(&self, until: Instant, wake: Option<&Request>, lost: bool) -> Result<Connection> {
         info!(phone = %self.id.fmt_short(), "connecting to phone");
         let Some(push) = &self.push else { return self.connect_once(CONNECT_TIMEOUT).await };
         let conn = match push.endpoint() {
             None if !lost => self.connect_once(CONNECT_TIMEOUT.min(until - Instant::now())).await?,
             url => {
-                let pushed = match url {
-                    Some(url) if wake => push.wake(&url).await,
+                let pushed = match (url, wake) {
+                    (Some(url), Some(req)) => push.wake(&url, req).await,
                     _ => Ok(()),
                 };
                 if let Err(e) = &pushed {
@@ -176,14 +176,14 @@ impl Phone {
         let mut guard = tokio::time::timeout_at(until.into(), self.conn.lock())
             .await
             .map_err(|_| anyhow!("timed out waiting for earlier requests"))?;
-        let (mut wake, mut lost) = (true, false);
+        let (mut wake, mut lost) = (Some(req), false);
         loop {
             let open = guard.take().filter(|c| c.close_reason().is_none());
             let conn = match open {
                 Some(conn) => conn,
                 None => {
                     let conn = self.connect(until, wake, lost).await?;
-                    wake = false;
+                    wake = None;
                     conn
                 }
             };
@@ -203,7 +203,7 @@ impl Phone {
             }
             warn!("lost the phone ({err:#}); connecting again");
             lost = true;
-            if !wake {
+            if wake.is_none() {
                 tokio::time::sleep(DIAL_PAUSE).await;
             }
         }
@@ -257,19 +257,23 @@ impl Push {
         self.endpoint.lock().expect("not poisoned").clone()
     }
 
-    /// POSTs a wake message to the push endpoint. The body is a constant: the
-    /// phone only needs to know someone wants to connect. `TTL`/`Urgency` are
+    /// POSTs a wake message to the push endpoint. It says at most whether there
+    /// is something to approve. `TTL`/`Urgency` are
     /// the Web Push headers UnifiedPush servers understand. Retried once.
-    async fn wake(&self, url: &str) -> Result<()> {
+    async fn wake(&self, url: &str, req: &Request) -> Result<()> {
         info!("waking phone via push");
-        if let Err(e) = self.post_wake(url).await {
+        if let Err(e) = self.post_wake(url, req).await {
             warn!("wake push failed ({e:#}); retrying once");
-            self.post_wake(url).await?;
+            self.post_wake(url, req).await?;
         }
         Ok(())
     }
 
-    async fn post_wake(&self, url: &str) -> Result<()> {
+    async fn post_wake(&self, url: &str, req: &Request) -> Result<()> {
+        let text = match req {
+            Request::ListKeys => "A host is asking for the phone's public keys. Tap to open phonetpm",
+            _ => "Tap to approve a phonetpm request",
+        };
         let req = self.http.post(url).header("TTL", "60").header("Urgency", "high");
         let req = if needs_tap(url) {
             // Shown by the ntfy app; tapping it opens phonetpm.
@@ -277,7 +281,7 @@ impl Push {
                 .header("X-Click", "phonetpm://wake")
                 .header("X-Priority", "high")
                 .header("X-Tags", "key")
-                .body("Tap to approve a phonetpm request")
+                .body(text)
         } else {
             req.body("wake")
         };
@@ -396,8 +400,8 @@ mod tests {
             .negotiated_key_exchange_group
     }
 
-    /// The request `post_wake` sends to `path`, in lower case.
-    async fn wake_request(path: &str) -> String {
+    /// What `post_wake` sends to `path` for `req`, in lower case.
+    async fn wake_request(path: &str, req: &Request) -> String {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}{path}", listener.local_addr().unwrap());
@@ -418,17 +422,21 @@ mod tests {
                 }
             }
         });
-        Push::new(None).unwrap().post_wake(&url).await.unwrap();
+        Push::new(None).unwrap().post_wake(&url, req).await.unwrap();
         server.await.unwrap()
     }
 
     #[tokio::test]
     async fn only_tap_endpoints_get_a_notification() {
-        let tap = wake_request("/topic#tap").await;
+        let ecdh = Request::Ecdh { key_id: "k".into(), peer_public_key: Vec::new(), description: None };
+        let tap = wake_request("/topic#tap", &ecdh).await;
         assert!(tap.starts_with("post /topic http/1.1\r\n"), "{tap}");
         assert!(tap.contains("\r\nx-click: phonetpm://wake\r\n"), "{tap}");
         assert!(tap.ends_with("\r\n\r\ntap to approve a phonetpm request"), "{tap}");
-        let plain = wake_request("/up123?up=1").await;
+        // Nothing to approve in this one.
+        let keys = wake_request("/topic#tap", &Request::ListKeys).await;
+        assert!(keys.ends_with("\r\n\r\na host is asking for the phone's public keys. tap to open phonetpm"), "{keys}");
+        let plain = wake_request("/up123?up=1", &ecdh).await;
         assert!(!plain.contains("\r\nx-"), "{plain}");
         assert!(plain.ends_with("\r\n\r\nwake"), "{plain}");
     }
@@ -437,7 +445,7 @@ mod tests {
     async fn wake_errors_omit_the_push_url() {
         let push = Push::new(None).unwrap();
         // Nothing listens on port 1.
-        let err = push.post_wake("http://127.0.0.1:1/secret-topic").await.unwrap_err();
+        let err = push.post_wake("http://127.0.0.1:1/secret-topic", &Request::ListKeys).await.unwrap_err();
         assert!(!format!("{err:#}").contains("secret-topic"), "{err:#}");
     }
 

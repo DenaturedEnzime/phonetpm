@@ -121,8 +121,8 @@ and [iPhone](#wake-up-via-ntfy).
 
 When a request comes in and there is no live connection, the daemon POSTs
 `wake` to that URL and keeps trying to connect. The push
-carries no data, and the push server only learns that this host wants to talk
-to the phone. A phone whose push endpoint is a plain ntfy topic marks it with
+says at most whether there is something to approve, and the push server only
+learns that this host wants to talk to the phone. A phone whose push endpoint is a plain ntfy topic marks it with
 `#tap` (never sent to the server). The daemon then sends a notification that
 opens the app when tapped.
 
