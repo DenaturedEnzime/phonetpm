@@ -289,8 +289,7 @@ const ANSWER_READ_TIMEOUT: Duration = Duration::from_secs(10);
 /// opening a stream (counted from the handshake or the last finished request).
 const IDLE_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// Application close codes sent to the peer.
-const CLOSE_NOT_ACCEPTED: u32 = 1;
+/// Application close codes sent to the peer, besides `proto::CLOSE_NOT_ACCEPTED`.
 const CLOSE_TOO_MANY: u32 = 2;
 const CLOSE_IDLE: u32 = 3;
 
@@ -398,7 +397,7 @@ async fn admit(
         .unwrap_or(false);
     if !accepted {
         tracing::info!(%peer, "peer not accepted, closing connection");
-        conn.close(VarInt::from_u32(CLOSE_NOT_ACCEPTED), b"not paired");
+        conn.close(VarInt::from_u32(proto::CLOSE_NOT_ACCEPTED), b"not paired");
         return None;
     }
     let Some(slot) = limits.try_acquire(remote) else {
