@@ -486,6 +486,7 @@ pub extern "system" fn Java_dev_phonetpm_app_Native_nativeInit(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::Ordering::SeqCst;
 
     #[test]
     fn conn_limits_per_peer_and_total() {
@@ -501,5 +502,162 @@ mod tests {
         let s = limits.state.lock();
         assert_eq!(s.total, 0);
         assert!(s.by_peer.is_empty());
+    }
+
+    /// The phone's side of a request: counts calls, and answers each only
+    /// once the test has approved it.
+    struct TestHandler {
+        calls: std::sync::atomic::AtomicU32,
+        approvals: Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+
+    impl Handler for Arc<TestHandler> {
+        fn handle(&self, _peer_id: String, _request: Request) -> Response {
+            let n = self.calls.fetch_add(1, SeqCst) + 1;
+            match self.approvals.lock().recv() {
+                Ok(()) => Response::Signature { der: vec![n as u8] },
+                Err(_) => Response::Denied,
+            }
+        }
+
+        fn accepts_peer(&self, _peer_id: String) -> bool {
+            true
+        }
+    }
+
+    struct TestPhone {
+        ep: Endpoint,
+        handler: Arc<TestHandler>,
+        approve: std::sync::mpsc::Sender<()>,
+    }
+
+    impl TestPhone {
+        async fn start() -> Self {
+            let ep = endpoint().await;
+            let (approve, approvals) = std::sync::mpsc::channel();
+            let handler = Arc::new(TestHandler { calls: Default::default(), approvals: Mutex::new(approvals) });
+            tokio::spawn(accept_loop(ep.clone(), Arc::new(handler.clone())));
+            TestPhone { ep, handler, approve }
+        }
+
+        async fn connect(&self, host: &Endpoint) -> Connection {
+            host.connect(self.ep.addr(), proto::ALPN).await.unwrap()
+        }
+
+        /// Waits until `n` requests in all have reached the handler, and a
+        /// little longer for any that should not.
+        async fn expect_calls(&self, n: u32) {
+            for _ in 0..100 {
+                if self.handler.calls.load(SeqCst) >= n {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert_eq!(self.handler.calls.load(SeqCst), n, "requests shown to the user");
+        }
+    }
+
+    async fn endpoint() -> Endpoint {
+        Endpoint::builder(presets::Minimal).alpns(vec![proto::ALPN.to_vec()]).bind().await.unwrap()
+    }
+
+    fn sign(description: &str) -> proto::Request {
+        proto::Request::Sign { key_id: "k".into(), data: vec![1, 2, 3], description: Some(description.into()) }
+    }
+
+    fn ecdh() -> proto::Request {
+        proto::Request::Ecdh { key_id: "k".into(), peer_public_key: vec![1, 2, 3], description: None }
+    }
+
+    /// Sends `req` as the host does; the stream then delivers the answer.
+    async fn ask(conn: &Connection, req: &proto::Request) -> RecvStream {
+        let (mut send, recv) = conn.open_bi().await.unwrap();
+        send.write_all(&proto::encode(req).unwrap()).await.unwrap();
+        send.finish().unwrap();
+        recv
+    }
+
+    /// The number of the call that was approved, or `None` without an answer.
+    async fn answer(mut recv: RecvStream) -> Option<u8> {
+        let frame = tokio::time::timeout(Duration::from_secs(5), recv.read_to_end(1000)).await.ok()?.ok()?;
+        match proto::decode(frame.get(4..)?).unwrap() {
+            proto::Response::Signature(der) => Some(der[0]),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn resent_request_is_shown_and_answered_once() {
+        for req in [sign("login"), ecdh()] {
+            let (phone, host) = (TestPhone::start().await, endpoint().await);
+            let first = phone.connect(&host).await;
+            let lost = ask(&first, &req).await;
+            phone.expect_calls(1).await;
+            first.close(0u32.into(), b"");
+
+            let second = phone.connect(&host).await;
+            let resent = ask(&second, &req).await;
+            phone.expect_calls(1).await;
+            phone.approve.send(()).unwrap();
+            assert_eq!(answer(resent).await, Some(1));
+            assert_eq!(answer(lost).await, None);
+
+            // The approval is used up.
+            let again = ask(&phone.connect(&host).await, &req).await;
+            phone.expect_calls(2).await;
+            drop(again);
+        }
+    }
+
+    /// The host may notice a dead connection before the phone does.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn only_the_latest_connection_gets_the_answer() {
+        let (phone, host) = (TestPhone::start().await, endpoint().await);
+        let (first, second) = (phone.connect(&host).await, phone.connect(&host).await);
+        let old = ask(&first, &sign("login")).await;
+        phone.expect_calls(1).await;
+        let new = ask(&second, &sign("login")).await;
+        phone.expect_calls(1).await;
+        phone.approve.send(()).unwrap();
+        assert_eq!(answer(new).await, Some(1));
+        assert_eq!(answer(old).await, None);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn other_requests_need_their_own_approval() {
+        let (phone, host, other_host) = (TestPhone::start().await, endpoint().await, endpoint().await);
+        let first = phone.connect(&host).await;
+        let _a = ask(&first, &sign("login")).await;
+        phone.expect_calls(1).await;
+        // Nothing was lost, so this is another client asking for the same.
+        let _b = ask(&first, &sign("login")).await;
+        phone.expect_calls(2).await;
+        first.close(0u32.into(), b"");
+
+        let second = phone.connect(&host).await;
+        let _c = ask(&second, &sign("another description")).await;
+        phone.expect_calls(3).await;
+        let stranger = phone.connect(&other_host).await;
+        let _d = ask(&stranger, &sign("login")).await;
+        phone.expect_calls(4).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn approval_without_a_connection_is_not_kept() {
+        let (phone, host) = (TestPhone::start().await, endpoint().await);
+        let first = phone.connect(&host).await;
+        let _lost = ask(&first, &ecdh()).await;
+        phone.expect_calls(1).await;
+        first.close(0u32.into(), b"");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        phone.approve.send(()).unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        let second = phone.connect(&host).await;
+        let again = ask(&second, &ecdh()).await;
+        phone.expect_calls(2).await;
+        phone.approve.send(()).unwrap();
+        assert_eq!(answer(again).await, Some(2));
     }
 }
