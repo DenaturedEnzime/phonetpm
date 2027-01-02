@@ -136,6 +136,8 @@ final class NodeController: ObservableObject {
 
     /// How long the node outlives the app going to the background.
     private static let grace: Double = 25
+    /// Background time kept for closing the connections.
+    private static let closing: Double = 5
 
     @Published private(set) var state: State = .stopped
 
@@ -189,14 +191,18 @@ final class NodeController: ObservableObject {
     }
 
     /// The app went to the background: keep serving for `grace` seconds (longer
-    /// while a request is in flight, until iOS ends the background task).
+    /// while a request is in flight, as far as iOS allows).
     func enterBackground() {
         guard node != nil || state == .starting else { return }
         if backgroundTask == .invalid {
             backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "phonetpm requests") {
+                // Only if the timer came too late. iOS kills an app that holds
+                // on to the task, but this much lets the hosts hear of it.
                 self.stopNow()
-                // Out of time: iOS kills an app that holds on to the task.
-                self.endBackgroundTask()
+                let task = self.backgroundTask
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
+                    if self.backgroundTask == task { self.endBackgroundTask() }
+                }
             }
         }
         scheduleStop(after: Self.grace)
@@ -206,7 +212,7 @@ final class NodeController: ObservableObject {
         stopTimer?.invalidate()
         stopTimer = Timer.scheduledTimer(withTimeInterval: seconds, repeats: false) { [weak self] _ in
             guard let self else { return }
-            if self.app.activity.busy {
+            if self.app.activity.busy, UIApplication.shared.backgroundTimeRemaining > Self.closing {
                 self.scheduleStop(after: 2)
             } else {
                 self.stopNow()
@@ -224,17 +230,16 @@ final class NodeController: ObservableObject {
         stopTimer?.invalidate()
         stopTimer = nil
         wantRunning = false
-        // No answer could reach a host once the endpoint is gone. These are
-        // recorded as failed, not as the user's refusal.
-        app.broker.abandonAll()
         guard let n = node else {
             endBackgroundTask()
             return
         }
         node = nil
         state = .stopped
-        // iOS may suspend the app as soon as the background task ends, so end
-        // it only once the endpoint is closed and the hosts were told.
+        // `stop` closes the connections and ends the requests on screen without
+        // an answer, so a host that is still waiting asks again later. iOS may
+        // suspend the app as soon as the background task ends, and the hosts
+        // would then hear nothing, so that comes last.
         let task = backgroundTask
         DispatchQueue.global(qos: .userInitiated).async {
             n.stop()

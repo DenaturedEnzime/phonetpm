@@ -292,13 +292,6 @@ final class RequestBroker: ObservableObject, @unchecked Sendable {
     /// Denies a pairing request still waiting for the user.
     func denyPairing() { denyWhere { $0.isPair } }
 
-    /// Answers everything with an error when the node stops and no answer
-    /// could reach the host anyway; history records these as failed.
-    func abandonAll() {
-        let waiting = lock.withLock { items }
-        for p in waiting { p.complete(.error(message: "phonetpm stopped before the request was answered")) }
-    }
-
     private func denyWhere(_ predicate: (PendingRequest) -> Bool) {
         let matching = lock.withLock { items.filter(predicate) }
         // Outside `lock`: completing may cancel a biometric prompt.
