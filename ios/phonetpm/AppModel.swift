@@ -105,11 +105,13 @@ final class AppModel: @unchecked Sendable {
     /// alone never approves anything. Blocks while the prompt is up: call off
     /// the main thread.
     func approveCrypto(_ p: PendingRequest) {
-        guard !p.decided else { return }
-        p.complete(performCrypto(p))
+        guard !p.decided, let response = performCrypto(p) else { return }
+        p.complete(response)
     }
 
-    private func performCrypto(_ p: PendingRequest) -> Response {
+    /// Nil if the request is over, or its connection was lost meanwhile.
+    private func performCrypto(_ p: PendingRequest) -> Response? {
+        let connection = p.connection
         // Removed while the sheet was up.
         guard hosts.isPaired(p.peerId) else { return .denied }
         guard let keyId = p.keyId, let meta = keys.find(keyId) else { return .unknownKey }
@@ -136,15 +138,27 @@ final class AppModel: @unchecked Sendable {
             broker.explain(p, KeyStore.explain(error))
             return .denied
         }
+        // The request stays up, so that the user can approve it again if the
+        // host is back.
+        let stillWaiting = {
+            if p.isWaiting(on: connection) { return true }
+            DispatchQueue.main.async {
+                self.broker.notice = "The connection to the host was lost while you approved. Approve again if the request is still there."
+            }
+            return false
+        }
+        guard stillWaiting() else { return nil }
         do {
+            let response: Response
             switch p.request {
             case let .sign(_, data, _):
-                return .signature(der: try keys.sign(meta, data: data, context: ctx))
+                response = .signature(der: try keys.sign(meta, data: data, context: ctx))
             case let .ecdh(_, peer, _):
-                return .sharedSecret(secret: try keys.ecdh(meta, peerSpki: peer, context: ctx))
+                response = .sharedSecret(secret: try keys.ecdh(meta, peerSpki: peer, context: ctx))
             default:
                 return .denied
             }
+            return stillWaiting() ? response : nil
         } catch let e as KeyStore.Failure {
             return .error(message: e.description)
         } catch {

@@ -443,7 +443,7 @@ struct HistoryView: View {
 /// Secure Enclave's own Face ID / Touch ID prompt for that one operation.
 struct ApprovalView: View {
     let app: AppModel
-    let pending: PendingRequest
+    @ObservedObject var pending: PendingRequest
     @ObservedObject private var hosts: PairedHosts
     @State private var working = false
     /// Approve ignores taps until the request has been on screen for a
@@ -452,7 +452,7 @@ struct ApprovalView: View {
 
     init(app: AppModel, pending: PendingRequest) {
         self.app = app
-        self.pending = pending
+        _pending = ObservedObject(wrappedValue: pending)
         _hosts = ObservedObject(wrappedValue: app.hosts)
     }
 
@@ -461,6 +461,10 @@ struct ApprovalView: View {
         VStack(spacing: 16) {
             Spacer()
             if pending.isPair { pairBody } else { cryptoBody }
+            if pending.disconnected {
+                Text("The connection to the host was lost. Waiting for it to ask again…")
+                    .foregroundStyle(.secondary)
+            }
             if working {
                 ProgressView()
             } else {
@@ -469,7 +473,7 @@ struct ApprovalView: View {
                         .buttonStyle(.bordered)
                     Button("Approve") { approve() }
                         .buttonStyle(.borderedProminent)
-                        .disabled(!armed)
+                        .disabled(!armed || pending.disconnected)
                 }
                 .controlSize(.large)
                 .padding(.top, 16)

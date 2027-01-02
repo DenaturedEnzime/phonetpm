@@ -71,7 +71,9 @@ final class NodeHandler: Handler, @unchecked Sendable {
         app.hosts.isPaired(peerId) || app.window.isOpen
     }
 
-    func requestChanged(requestId: UInt64, event: RequestEvent) -> Bool { true }
+    func requestChanged(requestId: UInt64, event: RequestEvent) -> Bool {
+        app.broker.changed(id: requestId, event: event)
+    }
 
     func handle(requestId: UInt64, peerId: String, request: Request) -> Response {
         guard let host = app.hosts.find(peerId) else {
@@ -81,26 +83,26 @@ final class NodeHandler: Handler, @unchecked Sendable {
             if case let .pair(hostName) = request {
                 return app.activity.run {
                     app.broker.submit(
-                        peerId: peerId, hostName: sanitizeText(hostName, maxChars: maxNameChars), request: request
+                        id: requestId, peerId: peerId, hostName: sanitizeText(hostName, maxChars: maxNameChars), request: request
                     )
                 }
             }
             return .denied
         }
-        return app.activity.run { dispatch(host, request) }
+        return app.activity.run { dispatch(host, requestId, request) }
     }
 
-    private func dispatch(_ host: PairedHost, _ request: Request) -> Response {
+    private func dispatch(_ host: PairedHost, _ id: UInt64, _ request: Request) -> Response {
         switch request {
         case .pair: return .paired(pushEndpoint: app.push.endpoint)
         case .listKeys: return .keys(keys: app.keys.keyInfos())
         case .pushEndpoint: return .pushEndpoint(endpoint: app.push.endpoint)
-        case let .sign(keyId, _, _): return gated(host, keyId, .ssh, request)
+        case let .sign(keyId, _, _): return gated(host, id, keyId, .ssh, request)
         case let .ecdh(keyId, peer, _):
             if app.keys.find(keyId) != nil, KeyStore.peerKey(peer) == nil {
                 return .error(message: "peer key is not an uncompressed P-256 point on the curve")
             }
-            return gated(host, keyId, .age, request)
+            return gated(host, id, keyId, .age, request)
         // Only post-quantum age keys answer this, and this app has none.
         case .unwrap: return .error(message: "the iPhone app does not support post-quantum age keys")
         }
@@ -109,13 +111,15 @@ final class NodeHandler: Handler, @unchecked Sendable {
     /// The Secure Enclave would happily sign with an age key or run ECDH
     /// with an SSH key (unlike Android's Keystore, which binds a key to its
     /// purpose), so the kind is checked here, before any UI.
-    private func gated(_ host: PairedHost, _ keyId: String, _ kind: KeyMeta.Kind, _ request: Request) -> Response {
+    private func gated(
+        _ host: PairedHost, _ id: UInt64, _ keyId: String, _ kind: KeyMeta.Kind, _ request: Request
+    ) -> Response {
         guard let meta = app.keys.find(keyId) else { return .unknownKey }
         guard meta.kind == kind else {
             return .error(message: kind == .ssh ? "key is not an SSH key" : "key is not an age key")
         }
         let response = app.broker.submit(
-            peerId: host.peerId, hostName: sanitizeText(host.hostName, maxChars: maxNameChars), request: request
+            id: id, peerId: host.peerId, hostName: sanitizeText(host.hostName, maxChars: maxNameChars), request: request
         )
         // The user may have removed the host while deciding; it gets nothing then.
         return app.hosts.isPaired(host.peerId) ? response : .denied
