@@ -390,6 +390,8 @@ struct KeysView: View {
     @ObservedObject var keys: KeyStore
     @State private var showCreate = false
     @State private var toDelete: KeyMeta?
+    @State private var toRename: KeyMeta?
+    @State private var newLabel = ""
     @State private var error: String?
 
     var body: some View {
@@ -412,6 +414,18 @@ struct KeysView: View {
                             .font(.system(.caption, design: .monospaced))
                             .foregroundStyle(.secondary)
                     }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+                    .contextMenu {
+                        Button {
+                            newLabel = sanitizeText(key.label, maxChars: maxNameChars)
+                            toRename = key
+                        } label: { Label("Rename", systemImage: "pencil") }
+                        Button {
+                            UIPasteboard.general.string = KeyStore.publicKeyText(key)
+                        } label: { Label("Copy public key", systemImage: "doc.on.doc") }
+                        Button(role: .destructive) { toDelete = key } label: { Label("Delete", systemImage: "trash") }
+                    }
                     .swipeActions {
                         Button("Delete", role: .destructive) { toDelete = key }
                     }
@@ -422,7 +436,7 @@ struct KeysView: View {
                 Button { showCreate = true } label: { Image(systemName: "plus") }
             }
             .sheet(isPresented: $showCreate) {
-                CreateKeyView { label, kind in
+                CreateKeyView(keys: keys) { label, kind in
                     showCreate = false
                     DispatchQueue.global(qos: .userInitiated).async {
                         do {
@@ -446,6 +460,19 @@ struct KeysView: View {
                 Text("\(sanitizeText(key.label, maxChars: maxNameChars)) will be removed from this phone. Hosts using it will lose access.")
             }
             .alert(
+                "Rename key",
+                isPresented: Binding(get: { toRename != nil }, set: { if !$0 { toRename = nil } }),
+                presenting: toRename
+            ) { key in
+                TextField("Name", text: $newLabel)
+                Button("Rename") {
+                    do { try keys.rename(key.id, label: newLabel) } catch { self.error = "Rename failed: \(error)" }
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: { _ in
+                Text("Only the name changes. Hosts see it when they next connect.")
+            }
+            .alert(
                 error ?? "",
                 isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })
             ) {
@@ -456,6 +483,7 @@ struct KeysView: View {
 }
 
 struct CreateKeyView: View {
+    let keys: KeyStore
     let onCreate: (String, KeyMeta.Kind) -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var label = ""
@@ -470,18 +498,22 @@ struct CreateKeyView: View {
                     Text("age").tag(KeyMeta.Kind.age)
                 }
                 .pickerStyle(.segmented)
+                if let problem, !clean.isEmpty {
+                    Text("This name does not work: \(problem.description).").foregroundStyle(.red)
+                }
             }
             .navigationTitle("New key")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Create") { onCreate(clean, kind) }.disabled(clean.isEmpty)
+                    Button("Create") { onCreate(clean, kind) }.disabled(problem != nil)
                 }
             }
         }
     }
 
     private var clean: String { sanitizeText(label, maxChars: maxNameChars) }
+    private var problem: KeyStore.Failure? { keys.problem(label: label, kind: kind) }
 }
 
 // MARK: - Hosts

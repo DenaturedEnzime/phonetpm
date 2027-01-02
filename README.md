@@ -241,6 +241,8 @@ takes an Approve tap, then Face ID or Touch ID. Differences from Android:
 - There is no passcode fallback, and enrolling another face or finger makes
   existing keys unusable.
 - There are no post-quantum age keys. Requests for one are refused.
+- Tap and hold a key to rename it or to copy its public key. Hosts see a new name
+  the next time they connect.
 - The Requests tab lists the requests that are waiting, then the history. Going
   back from a request leaves it waiting.
 - iOS suspends apps in the background, so there is no always-on mode: the
