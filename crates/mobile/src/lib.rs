@@ -20,8 +20,11 @@ use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 
+use crate::calls::{Calls, Left, RESUME_TIMEOUT};
+
 uniffi::setup_scaffolding!();
 
+mod calls;
 pub mod tagpq;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
@@ -212,8 +215,8 @@ impl Node {
                     .bind(),
             )
             .map_err(|e| NodeError::Bind(e.to_string()))?;
-        let handler: Arc<dyn Handler> = Arc::from(handler);
-        rt.spawn(accept_loop(ep.clone(), handler));
+        let calls = Calls::new(Arc::from(handler), RESUME_TIMEOUT);
+        rt.spawn(accept_loop(ep.clone(), calls));
         tracing::info!(id = %ep.id(), "phonetpm node started");
         Ok(Arc::new(Node { rt, ep }))
     }
@@ -242,10 +245,10 @@ const MAX_CONNECTIONS: usize = 64;
 const MAX_CONNECTIONS_PER_PEER: usize = 4;
 /// Concurrent bidi streams (requests) a single peer may open.
 const MAX_STREAMS_PER_CONN: u32 = 4;
-/// Concurrent handler calls, each occupying a blocking-pool thread.
-const MAX_HANDLER_CALLS: usize = 8;
 /// Deadline for a peer to deliver its complete request frame.
 const REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(10);
+/// Deadline for the host to read an answer.
+const ANSWER_READ_TIMEOUT: Duration = Duration::from_secs(10);
 /// A connection with no request in flight is closed after this long without
 /// opening a stream (counted from the handshake or the last finished request).
 const IDLE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -311,26 +314,24 @@ impl<K: Eq + Hash + Clone> Drop for ConnSlot<K> {
     }
 }
 
-async fn accept_loop(ep: Endpoint, handler: Arc<dyn Handler>) {
+async fn accept_loop(ep: Endpoint, calls: Arc<Calls>) {
     let handshakes = Arc::new(Semaphore::new(MAX_HANDSHAKES));
     let limits = ConnLimits::<EndpointId>::new(MAX_CONNECTIONS_PER_PEER, MAX_CONNECTIONS);
-    let handler_calls = Arc::new(Semaphore::new(MAX_HANDLER_CALLS));
     while let Some(incoming) = ep.accept().await {
         let Ok(permit) = handshakes.clone().try_acquire_owned() else {
             tracing::warn!("handshake limit reached, refusing incoming connection");
             incoming.refuse();
             continue;
         };
-        let handler = handler.clone();
         let limits = limits.clone();
-        let handler_calls = handler_calls.clone();
+        let calls = calls.clone();
         tokio::spawn(async move {
             // The handshake permit covers only the handshake and the cheap
             // admission check, never the lifetime of the connection.
-            let admitted = admit(incoming, &handler, &limits).await;
+            let admitted = admit(incoming, calls.handler(), &limits).await;
             drop(permit);
             if let Some((conn, slot)) = admitted {
-                serve_connection(conn, handler, handler_calls).await;
+                serve_connection(conn, calls).await;
                 drop(slot);
             }
         });
@@ -372,12 +373,9 @@ async fn admit(
     Some((conn, slot))
 }
 
-async fn serve_connection(
-    conn: Connection,
-    handler: Arc<dyn Handler>,
-    handler_calls: Arc<Semaphore>,
-) {
-    let peer = conn.remote_id().to_string();
+async fn serve_connection(conn: Connection, calls: Arc<Calls>) {
+    let peer = conn.remote_id();
+    let conn_id = calls::next_id();
     tracing::info!(%peer, "connection accepted");
     let mut streams = JoinSet::new();
     let mut idle_deadline = Instant::now() + IDLE_TIMEOUT;
@@ -391,11 +389,9 @@ async fn serve_connection(
                         break;
                     }
                 };
-                let handler = handler.clone();
-                let handler_calls = handler_calls.clone();
-                let peer = peer.clone();
+                let calls = calls.clone();
                 streams.spawn(async move {
-                    if let Err(e) = serve_stream(peer.clone(), send, recv, handler, handler_calls).await {
+                    if let Err(e) = serve_stream(peer, conn_id, send, recv, calls).await {
                         tracing::warn!(%peer, "request failed: {e}");
                     }
                 });
@@ -428,22 +424,33 @@ async fn read_request(recv: &mut RecvStream) -> Result<proto::Request, Box<dyn s
 }
 
 async fn serve_stream(
-    peer: String,
+    peer: EndpointId,
+    conn_id: u64,
     mut send: SendStream,
     mut recv: RecvStream,
-    handler: Arc<dyn Handler>,
-    handler_calls: Arc<Semaphore>,
+    calls: Arc<Calls>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let req = tokio::time::timeout(REQUEST_READ_TIMEOUT, read_request(&mut recv))
         .await
         .map_err(|_| "timed out reading request")??;
-    let _permit = handler_calls.acquire_owned().await?;
-    let resp = tokio::task::spawn_blocking(move || handler.handle(peer, req.into())).await?;
+    let resp = if calls::needs_user(&req) {
+        let mut ticket = calls.submit(peer, conn_id, req);
+        tokio::select! {
+            answer = &mut ticket.answer => answer.map_err(|_| "ended without an answer, or sent again")?,
+            stopped = send.stopped() => {
+                let left = if stopped.is_ok() { Left::Cancelled } else { Left::Lost };
+                calls.leave(&ticket, left);
+                return Err("the host is gone".into());
+            }
+        }
+    } else {
+        calls.answer_now(peer, req).await?
+    };
     let frame = proto::encode(&proto::Response::from(resp))?;
     send.write_all(&frame).await?;
     send.finish()?;
     // Keep the stream alive until the peer has read the response.
-    let _ = tokio::time::timeout(Duration::from_secs(10), send.stopped()).await;
+    let _ = tokio::time::timeout(ANSWER_READ_TIMEOUT, send.stopped()).await;
     Ok(())
 }
 
@@ -536,7 +543,8 @@ mod tests {
             let ep = endpoint().await;
             let (approve, approvals) = std::sync::mpsc::channel();
             let handler = Arc::new(TestHandler { calls: Default::default(), approvals: Mutex::new(approvals) });
-            tokio::spawn(accept_loop(ep.clone(), Arc::new(handler.clone())));
+            let calls = Calls::new(Arc::new(handler.clone()), RESUME_TIMEOUT);
+            tokio::spawn(accept_loop(ep.clone(), calls));
             TestPhone { ep, handler, approve }
         }
 
