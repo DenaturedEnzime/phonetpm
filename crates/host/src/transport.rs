@@ -377,4 +377,93 @@ mod tests {
         assert_eq!(kx_group(&conn), Some(NamedGroup::X25519MLKEM768));
         assert_eq!(kx_group(&incoming), Some(NamedGroup::X25519MLKEM768));
     }
+
+    /// Needs sockets, which the macOS build sandbox forbids.
+    mod with_phone {
+        use super::*;
+        use crate::testphone::TestPhone;
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+        fn requests() -> [Request; 2] {
+            [
+                Request::Sign { key_id: "k".into(), data: vec![1], description: Some("login".into()) },
+                Request::Ecdh { key_id: "k".into(), peer_public_key: vec![1], description: None },
+            ]
+        }
+
+        /// `phone` with a push endpoint, and the number of pushes to it.
+        async fn with_counted_pushes(mut phone: Phone) -> (Phone, Arc<AtomicUsize>) {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/topic#tap", listener.local_addr().unwrap());
+            let count = Arc::new(AtomicUsize::new(0));
+            tokio::spawn({
+                let count = count.clone();
+                async move {
+                    while let Ok((mut sock, _)) = listener.accept().await {
+                        count.fetch_add(1, SeqCst);
+                        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                        let _ = sock.read(&mut [0u8; 4096]).await;
+                        let _ = sock.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n").await;
+                    }
+                }
+            });
+            let push = Push::new(None).unwrap();
+            // Not through `checked_push_url`, which wants https.
+            *push.endpoint.lock().unwrap() = Some(url);
+            phone.push = Some(Arc::new(push));
+            (phone, count)
+        }
+
+        #[tokio::test]
+        async fn request_is_sent_again_if_the_connection_dies() {
+            for req in requests() {
+                let (mut user, phone) = TestPhone::start().await;
+                let (phone, pushes) = with_counted_pushes(phone).await;
+                let answer = async {
+                    for _ in 0..3 {
+                        let asked = user.next().await;
+                        assert_eq!(asked.request, req);
+                        asked.conn.close(0u32.into(), b"");
+                    }
+                    let asked = user.next().await;
+                    assert_eq!(asked.request, req);
+                    asked.answer(&Response::Signature(vec![7])).await;
+                };
+                let (resp, ()) = tokio::join!(phone.request(&req), answer);
+                assert_eq!(resp.unwrap(), Response::Signature(vec![7]));
+                assert_eq!(pushes.load(SeqCst), 1, "pushes for one request");
+            }
+        }
+
+        #[tokio::test]
+        async fn answers_are_final() {
+            for resp in [Response::Denied, Response::UnknownKey, Response::Error("no".into())] {
+                for req in requests() {
+                    let (mut user, phone) = TestPhone::start().await;
+                    let (phone, _) = with_counted_pushes(phone).await;
+                    let answer = async {
+                        let asked = user.next().await;
+                        let conn = asked.conn.clone();
+                        asked.answer(&resp).await;
+                        conn.close(0u32.into(), b"");
+                    };
+                    let (got, ()) = tokio::join!(phone.request(&req), answer);
+                    assert_eq!(got.unwrap(), resp);
+                    user.expect_quiet().await;
+                }
+            }
+        }
+
+        /// The phone closes connections from hosts it does not know.
+        #[tokio::test]
+        async fn unpaired_host_does_not_ask_again() {
+            let (mut user, phone) = TestPhone::start().await;
+            let (phone, _) = with_counted_pushes(phone).await;
+            let refuse = async { user.next().await.conn.close(proto::CLOSE_NOT_ACCEPTED.into(), b"not paired") };
+            let [req, _] = requests();
+            let (resp, ()) = tokio::join!(phone.request(&req), refuse);
+            resp.unwrap_err();
+            user.expect_quiet().await;
+        }
+    }
 }
