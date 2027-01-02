@@ -130,7 +130,7 @@ A request ends after 110 s in all, as sshd gives a login 120 s by default. If
 the connection dies before the answer, for example because the app was closed,
 the daemon sends the same request again until then, without another push. The
 phone treats it as the one it already shows. If an approval was lost that way,
-it has to be given again.
+it has to be given again. Interrupting `ssh` or `age` takes the request back.
 
 Pairing changed the wire format (`Paired` now carries the push endpoint), so
 the host and the app need to be updated together. The host only stores and

@@ -8,11 +8,12 @@ use anyhow::{anyhow, bail, Context, Result};
 use p256::ecdsa::Signature;
 use p256::elliptic_curve::sec1::ToEncodedPoint;
 use p256::pkcs8::DecodePublicKey;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::Mutex;
 use tracing::{debug, info, warn};
 
+use crate::control::while_connected;
 use crate::proto::{self, KeyInfo, KeyKind, Request, Response};
 use crate::transport::{response_kind, Phone};
 
@@ -229,10 +230,12 @@ impl Agent {
         }
     }
 
-    async fn handle_client(&self, mut stream: UnixStream) -> Result<()> {
+    async fn handle_client(&self, stream: UnixStream) -> Result<()> {
+        let (read, mut write) = stream.into_split();
+        let mut read = BufReader::new(read);
         loop {
             let mut len = [0u8; 4];
-            match stream.read_exact(&mut len).await {
+            match read.read_exact(&mut len).await {
                 Ok(_) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(()),
                 Err(e) => return Err(e.into()),
@@ -242,16 +245,17 @@ impl Agent {
                 bail!("agent message length {len} out of range");
             }
             let mut msg = vec![0u8; len];
-            stream.read_exact(&mut msg).await?;
-            let reply = match self.handle_message(&msg).await {
-                Ok(reply) => reply,
-                Err(e) => {
+            read.read_exact(&mut msg).await?;
+            let reply = match while_connected(&mut read, self.handle_message(&msg)).await {
+                Some(Ok(reply)) => reply,
+                Some(Err(e)) => {
                     warn!("agent request failed: {e:#}");
                     vec![SSH_AGENT_FAILURE]
                 }
+                None => return Ok(()),
             };
-            stream.write_all(&(reply.len() as u32).to_be_bytes()).await?;
-            stream.write_all(&reply).await.context("writing agent reply")?;
+            write.write_all(&(reply.len() as u32).to_be_bytes()).await?;
+            write.write_all(&reply).await.context("writing agent reply")?;
         }
     }
 }
