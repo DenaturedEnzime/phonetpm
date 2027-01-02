@@ -71,7 +71,9 @@ final class NodeHandler: Handler, @unchecked Sendable {
         app.hosts.isPaired(peerId) || app.window.isOpen
     }
 
-    func handle(peerId: String, request: Request) -> Response {
+    func requestChanged(requestId: UInt64, event: RequestEvent) -> Bool { true }
+
+    func handle(requestId: UInt64, peerId: String, request: Request) -> Response {
         guard let host = app.hosts.find(peerId) else {
             // Denied without any UI unless the user opened the pairing window.
             // A pending pairing counts as activity, so the background grace

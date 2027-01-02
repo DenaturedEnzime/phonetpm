@@ -3,6 +3,7 @@ package dev.phonetpm.app
 import uniffi.phonetpm_mobile.Handler
 import uniffi.phonetpm_mobile.KeyKind
 import uniffi.phonetpm_mobile.Request
+import uniffi.phonetpm_mobile.RequestEvent
 import uniffi.phonetpm_mobile.Response
 
 /**
@@ -13,7 +14,13 @@ class NodeHandler(private val app: App) : Handler {
     /** Cheap admission check right after the handshake; unpaired peers are dropped outside the window. */
     override fun acceptsPeer(peerId: String): Boolean = app.hosts.isPaired(peerId) || PairingWindow.isOpen()
 
-    override fun handle(peerId: String, request: Request): Response {
+    /**
+     * Not used on Android yet: a request its host gave up stays on screen until
+     * it times out, and the library then drops the answer.
+     */
+    override fun requestChanged(requestId: ULong, event: RequestEvent): Boolean = true
+
+    override fun handle(requestId: ULong, peerId: String, request: Request): Response {
         // Unpaired peers never keep the service awake: only a Pair the
         // broker admits to the UI counts as activity (see RequestBroker.submit).
         val host = app.hosts.find(peerId) ?: return when (request) {

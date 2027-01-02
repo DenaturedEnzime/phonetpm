@@ -134,12 +134,42 @@ impl From<Response> for proto::Response {
     }
 }
 
+/// What happened to a request while `Handler::handle` is running for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum RequestEvent {
+    /// The connection was lost, so an answer would reach nobody right now. The
+    /// host may ask again.
+    Disconnected,
+    /// The host asked again on a new connection, which gets the answer.
+    Resumed,
+    /// The host no longer wants an answer: its user interrupted the command,
+    /// or it has waited long enough.
+    Cancelled,
+    /// The host did not ask again after the connection was lost.
+    HostLost,
+    /// `Node::stop` was called.
+    Stopped,
+}
+
+impl RequestEvent {
+    /// Whether the request is over: whatever `handle` returns goes nowhere.
+    pub fn is_final(self) -> bool {
+        !matches!(self, Self::Disconnected | Self::Resumed)
+    }
+}
+
 /// Implemented by the app. `handle` is invoked on a blocking thread and may
 /// take as long as the biometric prompt needs; requests are handled
 /// concurrently, so the implementation must serialise UI itself.
 #[uniffi::export(callback_interface)]
 pub trait Handler: Send + Sync {
-    fn handle(&self, peer_id: String, request: Request) -> Response;
+    /// `request_id` is unique within the process.
+    fn handle(&self, request_id: u64, peer_id: String, request: Request) -> Response;
+    /// Called in order for each request that needs the user. After `Cancelled`,
+    /// `HostLost` or `Stopped` it cannot be answered any more and must leave the
+    /// screen. Returns false if `handle` has not got far enough to know
+    /// `request_id`; the event then comes again.
+    fn request_changed(&self, request_id: u64, event: RequestEvent) -> bool;
     /// Whether connections from `peer_id` should be served at all: true iff
     /// the peer is paired or the pairing window is open. Called once per
     /// connection right after the handshake; must be cheap and never show UI.
@@ -519,12 +549,16 @@ mod tests {
     }
 
     impl Handler for Arc<TestHandler> {
-        fn handle(&self, _peer_id: String, _request: Request) -> Response {
+        fn handle(&self, _request_id: u64, _peer_id: String, _request: Request) -> Response {
             let n = self.calls.fetch_add(1, SeqCst) + 1;
             match self.approvals.lock().recv() {
                 Ok(()) => Response::Signature { der: vec![n as u8] },
                 Err(_) => Response::Denied,
             }
+        }
+
+        fn request_changed(&self, _request_id: u64, _event: RequestEvent) -> bool {
+            true
         }
 
         fn accepts_peer(&self, _peer_id: String) -> bool {

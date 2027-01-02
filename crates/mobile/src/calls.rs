@@ -85,7 +85,7 @@ impl Calls {
     pub(crate) async fn answer_now(&self, peer: EndpointId, request: proto::Request) -> Result<Response, JoinError> {
         let _permit = self.permits.acquire().await;
         let handler = self.handler.clone();
-        tokio::task::spawn_blocking(move || handler.handle(peer.to_string(), request.into())).await
+        tokio::task::spawn_blocking(move || handler.handle(next_id(), peer.to_string(), request.into())).await
     }
 
     /// Hands the request to the handler, or takes over the open call it was
@@ -123,7 +123,7 @@ impl Calls {
             return;
         }
         let handler = self.handler.clone();
-        let answer = tokio::task::spawn_blocking(move || handler.handle(peer.to_string(), request.into())).await;
+        let answer = tokio::task::spawn_blocking(move || handler.handle(id, peer.to_string(), request.into())).await;
         let stream = self.take(|c| c.id == id).and_then(|call| call.answer);
         if let (Ok(answer), Some(stream)) = (answer, stream) {
             // Nobody to tell if the stream ended just now.
