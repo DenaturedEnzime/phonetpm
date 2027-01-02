@@ -13,6 +13,7 @@ use tokio::sync::Mutex;
 use tracing::{debug, info, warn};
 
 use crate::config;
+use crate::keylist::KeyList;
 use crate::proto::{self, Request, Response};
 
 /// Upper bound on a request, from waking the phone to the answer. sshd gives a
@@ -53,6 +54,7 @@ pub struct Phone {
     conn: Mutex<Option<Connection>>,
     last_request: std::sync::Mutex<Instant>,
     push: Option<Arc<Push>>,
+    keys: Arc<KeyList>,
 }
 
 impl Phone {
@@ -63,6 +65,7 @@ impl Phone {
             conn: Mutex::new(None),
             last_request: std::sync::Mutex::new(Instant::now()),
             push: None,
+            keys: Arc::default(),
         }
     }
 
@@ -84,6 +87,17 @@ impl Phone {
     pub fn with_push(mut self, endpoint: Option<String>) -> Result<Self> {
         self.push = Some(Arc::new(Push::new(endpoint)?));
         Ok(self)
+    }
+
+    /// Keeps the phone's SSH keys in `keys`.
+    pub fn with_keys(mut self, keys: KeyList) -> Self {
+        self.keys = Arc::new(keys);
+        self
+    }
+
+    /// Kept up to date whenever the phone is connected.
+    pub fn keys(&self) -> &KeyList {
+        &self.keys
     }
 
     async fn connect_once(&self, timeout: Duration) -> Result<Connection> {
@@ -134,8 +148,10 @@ impl Phone {
                 }
             }
         };
-        let (push, refresh) = (push.clone(), conn.clone());
-        tokio::spawn(async move { push.refresh(&refresh).await });
+        let (push, keys, refresh) = (push.clone(), self.keys.clone(), conn.clone());
+        tokio::spawn(async move {
+            tokio::join!(push.refresh(&refresh), refresh_keys(&keys, &refresh));
+        });
         Ok(conn)
     }
 
@@ -145,6 +161,11 @@ impl Phone {
         self.touch();
         let resp = self.request_inner(req).await;
         self.touch();
+        match (&resp, req) {
+            (Ok(Response::Keys(keys)), _) => self.keys.set(keys),
+            (Ok(Response::UnknownKey), Request::Sign { key_id, .. }) => self.keys.forget(key_id),
+            _ => {}
+        }
         resp
     }
 
@@ -192,6 +213,20 @@ impl Phone {
 /// Whether the phone closed the connection because it does not know this host.
 fn refused(closed: &ConnectionError) -> bool {
     matches!(closed, ConnectionError::ApplicationClosed(c) if c.error_code == proto::CLOSE_NOT_ACCEPTED.into())
+}
+
+/// The phone answers this without the user, and it is connected anyway, so new
+/// and deleted keys are noticed without waking it for them.
+async fn refresh_keys(keys: &KeyList, conn: &Connection) {
+    let resp = match proto::encode(&Request::ListKeys) {
+        Ok(frame) => roundtrip(conn, &frame, REFRESH_TIMEOUT).await,
+        Err(e) => Err(e.into()),
+    };
+    match resp {
+        Ok(Response::Keys(listed)) => keys.set(&listed),
+        Ok(other) => debug!("unexpected response to ListKeys: {}", response_kind(&other)),
+        Err(e) => debug!("phone did not list its keys: {e:#}"),
+    }
 }
 
 /// The phone's push endpoint and the HTTP client to wake it.

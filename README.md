@@ -132,6 +132,11 @@ the daemon sends the same request again until then, without another push. The
 phone treats it as the one it already shows. If an approval was lost that way,
 it has to be given again. Interrupting `ssh` or `age` takes the request back.
 
+The daemon keeps the phone's SSH public keys in `keys.toml` next to
+`config.toml`, so `ssh` learns of them without the phone, and only a login that
+uses one of them wakes it. The list is updated whenever the phone is connected.
+After creating a key, `phonetpm keys` fetches it at once.
+
 Pairing changed the wire format (`Paired` now carries the push endpoint), so
 the host and the app need to be updated together. The host only stores and
 POSTs to `https` push URLs and does not follow redirects.
@@ -393,8 +398,8 @@ Both apps:
 - Notifications only say that there is a phonetpm request; the details are on
   the approval screen.
 - Relays only see ciphertext; connections upgrade to direct paths when possible.
-- The host never logs request or response payloads, writes `config.toml` with
-  mode 0600, and zeroizes ECDH secrets and file keys after use.
+- The host never logs request or response payloads, writes `config.toml` and
+  `keys.toml` with mode 0600, and zeroizes ECDH secrets and file keys after use.
 
 Android:
 

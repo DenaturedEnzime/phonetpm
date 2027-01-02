@@ -4,6 +4,7 @@
 pub mod agekey;
 pub mod config;
 pub mod control;
+pub mod keylist;
 pub mod sshagent;
 #[cfg(test)]
 mod testphone;
